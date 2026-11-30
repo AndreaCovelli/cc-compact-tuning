@@ -237,3 +237,29 @@ def test_explicit_weights_do_not_apply_the_fitted_factor(monkeypatch, tmp_path, 
     assert "fitted: x" not in out
     fit, api = (float(x) for x in re.findall(r"one compaction costs (\d+)K", out))
     assert fit == api
+
+
+def test_session_totals_add_up_to_the_whole_replay():
+    main_ = growing_session(100) | {
+        "t": [request(7200 + 60.0 * i, cr=20e3 + 2e3 * i, cw1=2e3) for i in range(80)]
+    }
+    A = replay.session_curves(main_, {}, M)
+    assert A.shape == (2, len(replay.GRID), 4)
+    for j, t in enumerate(replay.GRID):
+        assert A.sum(0)[j] == pytest.approx(replay.totals(*replay.simulate(main_, {}, t, M), M))
+
+
+def test_report_bootstraps_weights_and_sessions_together_and_prints_the_simulator_gap(
+    monkeypatch, tmp_path, capsys
+):
+    monkeypatch.setattr(replay, "MIN_COMPACTIONS", 3)
+    np.savez(
+        tmp_path / "bootstrap_log.npz",
+        opus_w=np.array([[2.0, 0.036, 7.0], [2.2, 0.04, 8.0]]),
+        fable_w=np.empty((0, 3)),
+    )
+    replay.report(compacting_store(replay.OPUS), tmp_path, model=replay.OPUS)
+    out = capsys.readouterr().out
+    assert "over 2 bootstrap draws (fitted weights and sessions resampled together)" in out
+    assert "cost of 200K over the optimum" in out
+    assert re.search(r"% vs actual, the simulator's error", out)

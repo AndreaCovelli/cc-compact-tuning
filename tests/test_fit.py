@@ -100,3 +100,12 @@ def test_with_summaries_adds_measured_compaction_tokens():
     out_ws, ok = fit.with_summaries([w], S)
     assert ok
     assert out_ws[0]["X"][0] == pytest.approx([3500, 0, 1000, 0.97 * 160e3, 6000])
+
+
+def test_cluster_resample_draws_whole_clusters():
+    keys = ["a", "a", "b", "c", "c", "c"]
+    rng = np.random.default_rng(0)
+    for _ in range(20):
+        idx = fit.resample_clusters(rng, keys)
+        counts = np.bincount(idx, minlength=len(keys))
+        assert counts[0] == counts[1] and counts[3] == counts[4] == counts[5]

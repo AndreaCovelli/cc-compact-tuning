@@ -12,7 +12,7 @@ Fable's own `(write, read, output)` weights instead of tying them to API ratios.
 
 The log also carries the 7-day percentage, so the same whole windows (5h percentage rising by
 at least 15 points, strictly below 100%) give how many 5h points one 7d point is worth: the
-pooled 5h rise over the pooled 7d rise, bootstrapped by window. Both limits see the same usage,
+pooled 5h rise over the pooled 7d rise, bootstrapped by 7d account. Both limits see the same usage,
 so attribution and unexplained jumps don't matter here; the 7d value is logged in whole percent,
 so only the pooled ratio is reliable, not a single window's.
 
@@ -28,7 +28,7 @@ import numpy as np
 from scipy.optimize import least_squares
 
 from . import replay, store
-from .fit import LOG_F_BOUNDS, TIE
+from .fit import LOG_F_BOUNDS, TIE, resample_clusters
 from .pricing import API_W, CATS, MODELS, local, model_factor, price_ratio, row
 from .store import Store
 from .windows import (
@@ -106,13 +106,13 @@ def weekly_windows(
 
 
 def weekly_ratio(ws: list[tuple[str, float, float]], n_boot: int = 500) -> dict:
-    """5h points per 7d point, pooled over windows, with a 10/50/90% bootstrap by window."""
+    """5h points per 7d point, pooled over windows, with a 10/50/90% bootstrap by 7d account."""
     d5 = np.array([w[1] for w in ws], float)
     d7 = np.array([w[2] for w in ws], float)
     rng = np.random.default_rng(0)
     boot = []
     for _ in range(n_boot):
-        i = rng.integers(0, len(ws), len(ws))
+        i = resample_clusters(rng, [w[0] for w in ws])
         if d7[i].sum() > 0:
             boot.append(d5[i].sum() / d7[i].sum())
     by_acct: dict[str, list[float]] = collections.defaultdict(lambda: [0.0, 0.0])
@@ -468,7 +468,7 @@ def _show_fit(label: str, f: dict) -> None:
 
 
 def report(S: Store, data_dir: Path, log: Path, synthetic_log: bool = False) -> None:
-    """Fit whole windows from the rate-limit log, bootstrap by window, and save `bootstrap_log.npz`."""
+    """Fit whole windows from the rate-limit log, bootstrap by 7d account, and save `bootstrap_log.npz`."""
     if synthetic_log:
         w_true = dict(budget=9.5e6, cw5=1.9, read=0.036, out=7.0, sonnet=1.6, fable=(7.0, 0.108, 24.5))
         rows, S_syn = synthetic(S, w_true)
@@ -504,28 +504,34 @@ def report(S: Store, data_dir: Path, log: Path, synthetic_log: bool = False) -> 
     _show_fit("free Fable + free cw5", f_free)
 
     rng = np.random.default_rng(0)
+    accts = [w["acct"] for w in W]
     B_opus, B_fab = [], []
     vals = {
         k: []
         for k in ("cw5", "read", "out", "sonnet", "fable_w", "fable_r", "fable_o", "fable_read", "fable_out")
     }
     for _ in range(500):
-        Wb = [W[i] for i in rng.integers(0, len(W), len(W))]
+        Wb = [W[i] for i in resample_clusters(rng, accts)]
         g = fit(Wb, free_cw5=True, fable_mode="free")
         B_opus.append((g["cw5"], g["read"], g["out"]))
         vals["cw5"].append(g["cw5"])
         vals["read"].append(g["read"])
         vals["out"].append(g["out"])
         vals["sonnet"].append(g["sonnet"])
-        vals["fable_w"].append(g["fable_ratios"][0])
-        vals["fable_r"].append(g["fable_ratios"][1])
-        vals["fable_o"].append(g["fable_ratios"][2])
-        vals["fable_read"].append(g["fable_read"])
-        vals["fable_out"].append(g["fable_out"])
-        if not np.isnan(g["fable_read"]):
+        free = g["fable_mode"] == "free"  # fewer than 3 Fable windows in the resample: not a free fit
+        nan = float("nan")
+        vals["fable_w"].append(g["fable_ratios"][0] if free else nan)
+        vals["fable_r"].append(g["fable_ratios"][1] if free else nan)
+        vals["fable_o"].append(g["fable_ratios"][2] if free else nan)
+        vals["fable_read"].append(g["fable_read"] if free else nan)
+        vals["fable_out"].append(g["fable_out"] if free else nan)
+        if free:
             B_fab.append((g["cw5"], g["fable_read"], g["fable_out"]))
 
-    print("\nbootstrap 10/50/90% (free Fable + free cw5, missing-model resamples excluded):")
+    print(
+        "\nbootstrap 10/50/90% by 7d account "
+        f"({len(set(accts))} accounts; free Fable + free cw5, resamples missing a model excluded):"
+    )
     for label_k, fmt in (
         ("cw5", ".2f"),
         ("read", ".4f"),

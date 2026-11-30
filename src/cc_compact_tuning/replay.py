@@ -17,8 +17,11 @@ Tokens are weighed either with per-model fitted weights from `fit-log` (when ava
 `FITTED_MODEL_W`, e.g. Fable) or at the model's API price ratios to Opus (Haiku costs 5x above a
 100K prompt), times its fitted factor in `FITTED_FACTOR` (Sonnet), followed by Opus usage weights
 (`FITTED_W`); the API comparison uses the API ratios alone. A model with fewer than MIN_COMPACTIONS
-measured compactions is replayed on the Opus sessions instead. The bootstrap interval covers weight
-uncertainty only, not session sampling or extrapolation beyond observed triggers.
+measured compactions is replayed on the Opus sessions instead.
+
+The replay at the trigger actually in use does not reproduce the real usage exactly; that gap is
+printed and bounds how finely triggers can be told apart. The bootstrap resamples the fitted weights
+and the sessions together; it does not cover that gap or extrapolation beyond observed triggers.
 """
 
 import collections
@@ -243,8 +246,19 @@ SHOWN = (60e3, 80e3, 100e3, 120e3, 140e3, 150e3, 160e3, 168e3, 180e3, 190e3, 200
 SHOWN += (300e3, 400e3, 1e12)
 
 
-def curve(main_, comps, M, model=OPUS):
-    return {t: totals(*simulate(main_, comps, t, M), M, model) for t in GRID}
+def session_curves(main_, comps, M, model=OPUS):
+    """Opus-equivalent token totals [input, cache write, cache read, output] of each session at every
+    trigger in GRID, shape (sessions, len(GRID), 4). Sessions replay independently, so the totals of
+    any subset or resample of them just add up."""
+    A = np.empty((len(main_), len(GRID), 4))
+    for i, (sid, rs) in enumerate(main_.items()):
+        for j, t in enumerate(GRID):
+            A[i, j] = totals(*simulate({sid: rs}, comps, t, M), M, model)
+    return A
+
+
+def curve(A):
+    return dict(zip(GRID, A.sum(0), strict=True))
 
 
 def pct(x):
@@ -337,11 +351,14 @@ def report(S: Store, data_dir: Path, fitted: list[float] | None = None, model: s
 
     actual = [(r["inp"], r["cw5"] + r["cw1"], r["cr"], r["out"], r["t"]) for rs in main_.values() for r in rs]
     c_pres = [c["pre"] for cs in comps.values() for c in cs]
-    C_api = curve(main_, comps, M, model)
+    A_api = session_curves(main_, comps, M, model)
+    C_api = curve(A_api)
     tact_api = totals(actual, c_pres, M, model)
     if use_model_w:
-        C_fit, tact_fit = curve(main_, comps, M, OPUS), totals(actual, c_pres, M, OPUS)
-    else:  # a fitted factor scales every category alike: the optimum and percentages stay put
+        A_fit = session_curves(main_, comps, M, OPUS)
+        C_fit, tact_fit = curve(A_fit), totals(actual, c_pres, M, OPUS)
+    else:
+        A_fit = A_api  # a fitted factor scales every category alike: the optimum and percentages stay put
         C_fit, tact_fit = {t: factor * v for t, v in C_api.items()}, factor * tact_api
 
     scenarios = [
@@ -362,31 +379,40 @@ def report(S: Store, data_dir: Path, fitted: list[float] | None = None, model: s
                 else ""
             )
         )
-        print(f"   actual {weigh(tact_use, w) / 1e6:.1f}M units; replay at 168K {cost[168e3] / 1e6:.1f}M")
+        actual_units = weigh(tact_use, w)
+        print(
+            f"   actual {actual_units / 1e6:.1f}M units; replay at 168K {cost[168e3] / 1e6:.1f}M"
+            f" ({100 * (cost[168e3] / actual_units - 1):+.1f}% vs actual, the simulator's error at the"
+            f" trigger in use)"
+        )
         for t in SHOWN:
             print(
                 f"   trigger {label(t):>6s} (window {label(t + 33e3) if t < 1e9 else '-':>5s}):"
                 f" {100 * (cost[t] / cost[best] - 1):+5.1f}% vs best ({label(best)})"
             )
 
-    # Weight uncertainty: every bootstrap sample of the fit, through the same replay.
+    # Weight and session uncertainty: each bootstrap sample of the fit with its own resample of sessions.
     boot = _boot_weights(data_dir, model, use_model_w) if fitted is None else None
     if boot is not None:
         ws_boot, boot_api = boot
-        C_b = C_api if boot_api and use_model_w else C_fit  # Opus samples on Fable: API ratios
-        opt, pen, pen2 = [], [], []
+        A_b = A_api if boot_api and use_model_w else A_fit
+        flat, n = A_b.reshape(len(A_b), -1), len(A_b)
+        rng = np.random.default_rng(0)
+        i168, i200, i270 = (GRID.index(t) for t in (168e3, 200e3, 270e3))
+        opt, pen = [], []
         for w_b in ws_boot:
-            cost = {t: weigh(v, w_b) for t, v in C_b.items()}
-            b = min(cost, key=cost.get)
-            opt.append(b)
-            pen.append(100 * (cost[168e3] / cost[b] - 1))
-            pen2.append(100 * (cost[270e3] / cost[b] - 1))
+            tot = (np.bincount(rng.integers(0, n, n), minlength=n) @ flat).reshape(len(GRID), 4)
+            cost = weigh(tot, w_b)
+            b = int(np.argmin(cost))
+            opt.append(GRID[b])
+            pen.append([100 * (cost[i] / cost[b] - 1) for i in (i168, i200, i270)])
+        pen = np.array(pen)
         print(
-            f"\nover {len(ws_boot)} bootstrap fits (weight uncertainty only): optimum trigger 10/50/90% = "
-            + " / ".join(label(x) for x in pct(opt))
-            + f"; cost of 168K over the optimum {' / '.join(f'{x:.1f}%' for x in pct(pen))}"
-            + f"; of 270K (300K window) {' / '.join(f'{x:.1f}%' for x in pct(pen2))}"
+            f"\nover {len(ws_boot)} bootstrap draws (fitted weights and sessions resampled together):"
+            f" optimum trigger 10/50/90% = {' / '.join(label(x) for x in pct(opt))}"
         )
+        for k, name in enumerate(("168K", "200K", "270K (300K window)")):
+            print(f"   cost of {name} over the optimum: {' / '.join(f'{x:.1f}%' for x in pct(pen[:, k]))}")
 
     # Stability: sessions grouped by the week they started.
     print("\nby week the session started, fitted weights:")
@@ -399,7 +425,7 @@ def report(S: Store, data_dir: Path, fitted: list[float] | None = None, model: s
         sub = {s: rs for s, rs in main_.items() if a <= rs[0]["t"] < b}
         if not sub:
             continue
-        C_sub = curve(sub, comps, M, OPUS if use_model_w else model)
+        C_sub = curve(A_fit[[i for i, s_ in enumerate(main_) if s_ in sub]])
         cost = {t: weigh(v, fitted_w) for t, v in C_sub.items()}
         best = min(cost, key=cost.get)
         print(

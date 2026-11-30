@@ -12,9 +12,13 @@ subscription prices the model relative to Opus as the API does.
 
 `report` also prints degrees-of-freedom-adjusted RMS, leave-one-out RMS, per-window leverage, and
 when Fable windows are present, a date-step diagnostic testing whether a budget step at the first
-Fable window explains the data as well as a Fable factor.
+Fable window explains the data as well as a Fable factor. The bootstrap resamples whole 7-day blocks
+of windows (calendar weeks): windows in one week share a weekly limit and a workload, and the hit
+windows before the rate-limit log existed carry no account to cluster on instead.
 """
 
+import collections
+from collections.abc import Hashable, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -30,6 +34,20 @@ SONNET_API = PRICES["claude-sonnet-5-5"][0] / OPUS[0]  # 0.5: a Sonnet token in 
 FABLE_API = PRICES["claude-fable-5-2"][0] / OPUS[0]  # 2, except cache reads (1)
 LOG_W_BOUNDS = (-30.0, 0.0)
 LOG_F_BOUNDS = (-4.0, 4.0)
+WEEK = 7 * 86400
+
+
+def resample_clusters(rng: np.random.Generator, keys: Sequence[Hashable]) -> np.ndarray:
+    """Indices of a cluster bootstrap sample: whole clusters (equal `keys`) drawn with replacement.
+
+    Windows of one account share its weekly limit, cache habits and workload, so they are not
+    independent draws; resampling single windows would make the intervals too narrow."""
+    clusters: dict[Hashable, list[int]] = collections.defaultdict(list)
+    for i, k in enumerate(keys):
+        clusters[k].append(i)
+    members = list(clusters.values())
+    picks = rng.integers(0, len(members), len(members))
+    return np.array([i for p in picks for i in members[p]], dtype=int)
 
 
 def with_summaries(ws: list[dict], store: Store) -> tuple[list[dict], bool]:
@@ -256,20 +274,27 @@ def report(store: Store, data_dir: Path, n_boot: int = 1000) -> None:
         a, b, c = rel(f)
         print(f"  out/input {c:5.1f}: read {b:.4f}, rms {100 * f['rms']:.2f}%")
 
-    # Bootstrap over windows; the Fable factor is free or fixed as in the full fit.
+    # Bootstrap over calendar weeks of windows; the Fable factor is free or fixed as in the full fit.
     rng = np.random.default_rng(0)
+    weeks = [int(w["hit"] // WEEK) for w in clean]
     B = []
     for _ in range(n_boot):
-        ws = [clean[i] for i in rng.integers(0, len(clean), len(clean))]
+        ws = [clean[i] for i in resample_clusters(rng, weeks)]
         f = fit(ws, free_fable=base["free_fable"])
-        B.append((*rel(f)[1:], *rel(f, "out")[:2], f["sonnet"], 2 / f["write"], f["fable"]))
+        fable = f["fable"] if has_fable(ws) else np.nan  # no Fable-heavy window: the factor is unidentified
+        B.append((*rel(f)[1:], *rel(f, "out")[:2], f["sonnet"], 2 / f["write"], fable))
     B = np.array(B)
-    print("\nbootstrap 10/50/90%:")
+    print(f"\nbootstrap 10/50/90% by calendar week ({len(set(weeks))} weeks):")
     names = ["read (write=2)", "output (write=2)", "write (out=5)", "read (out=5)", "sonnet factor"]
     names += ["budget M", "fable factor"]
     for i, n in enumerate(names):
-        q = np.percentile(B[:, i], [10, 50, 90]) / (1e6 if n == "budget M" else 1)
-        print(f"  {n:18s} {q[0]:.4g} {q[1]:.4g} {q[2]:.4g}")
+        q = np.nanpercentile(B[:, i], [10, 50, 90]) / (1e6 if n == "budget M" else 1)
+        note = (
+            f"  ({int(np.isnan(B[:, i]).sum())} resamples without Fable excluded)"
+            if np.isnan(B[:, i]).any()
+            else ""
+        )
+        print(f"  {n:18s} {q[0]:.4g} {q[1]:.4g} {q[2]:.4g}{note}")
     data_dir.mkdir(parents=True, exist_ok=True)
     np.save(data_dir / "bootstrap.npy", B)
 
