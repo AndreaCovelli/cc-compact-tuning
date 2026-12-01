@@ -170,7 +170,7 @@ yours is elsewhere. The data directory is outside the repository: it holds your 
   `T* = R + sqrt(2 g (rf R + K0 / r))`. Bootstrap intervals over `replay` resample the fitted
   weights and the sessions together (discrete nearest-rank percentiles, so `"never"` is not
   interpolated). They do not cover the simulator's own error, which `replay` prints as the gap
-  between the replay at `168K` and actual usage (`-1.5%` on Opus), nor extrapolation beyond observed
+  between the replay at `168K` and actual usage (`-1.4%` on Opus), nor extrapolation beyond observed
   compaction triggers: nearly all sessions ran at about `168K`, so triggers far from it are
   simulated, not observed.
 - **Credit-table check (by hand).** Claude Code caches a GrowthBook flag, `tengu_amber_tally`,
@@ -184,7 +184,7 @@ yours is elsewhere. The data directory is outside the repository: it holds your 
   auto compactions (`MIN_COMPACTIONS`), else Opus's sessions. For models with per-model weights
   fitted directly by `fit-log` (`FITTED_MODEL_W`, currently Fable), `replay` uses those weights
   directly on raw tokens rather than scaling by API price ratios. For models with one fitted
-  factor on their API ratios (`FITTED_FACTOR`, currently Sonnet `×1.36`), the fitted scenario
+  factor on their API ratios (`FITTED_FACTOR`, currently Sonnet `×1.39`), the fitted scenario
   multiplies the API ratios by it; the API comparison does not. The factor scales every category
   alike, so it changes the totals but not the optimum or the percentages.
 - **Limits.** The replay counts limit usage only: it ignores what a compaction does to answer
@@ -196,7 +196,7 @@ yours is elsewhere. The data directory is outside the repository: it holds your 
   re-run with them varied. Fable's weights rest on few windows and `16` compactions, so they are
   the loosest.
 
-## Results (2026-11-30)
+## Results (2026-12-01)
 
 Measured on one user's **Claude Pro** accounts (transcripts from Oct 15, rate-limit log from
 Nov 12). Budgets are per account and plan; other plans and other times may differ, and results
@@ -204,57 +204,57 @@ from them are what would show how plans compare.
 
 ### Weights
 
-Fitted on **80 clean whole windows** (`dp ≥ 15%`) in `fit-log` (Nov 12–30; 1 window skipped for an
-unexplained `+9%` external-usage jump; `0.04%` unattributed tokens in overlaps; `rms = 1.83`
-percentage points, median `|error| = 0.70pp`), and compared with **34 clean hit windows** out
-of 41 in `fit` (Oct 15–Nov 29; in-sample `rms = 2.93%`, dof-adjusted `3.17%`, leave-one-out
+Fitted on **81 clean whole windows** (`dp ≥ 15%`) in `fit-log` (Nov 12–Dec 1; 1 window skipped for an
+unexplained `+9%` external-usage jump; `0.04%` unattributed tokens in overlaps; `rms = 1.80`
+percentage points, median `|error| = 0.69pp`), and compared with **35 clean hit windows** out
+of 42 in `fit` (Oct 15–Nov 30; in-sample `rms = 2.99%`, dof-adjusted `3.23%`, leave-one-out
 `3.73%`). The two fits use the same transcripts and accounts, so agreement between them is a
 consistency check, not an independent confirmation:
 
-| weight (relative to input = 1, 1h write = 2) | API | `fit` (34 hit windows, with summaries) | `fit-log` (80 log windows, free Fable) |
+| weight (relative to input = 1, 1h write = 2) | API | `fit` (35 hit windows, with summaries) | `fit-log` (81 log windows, free Fable) |
 |---|---|---|---|
-| 5m cache write (`cw5`) | 1.25 | 1.25 (tied) | 2.16 (80%: 2.00–3.05) |
-| cache read | 0.05 | 0.0327 (80%: 0.029–0.035) | 0.0368 (80%: 0.0314–0.0392) |
-| output | 5 | 6.81 (80%: 5.2–7.9) | 8.04 (80%: 7.35–8.65) |
-| Sonnet token vs Opus token | 0.5 | 0.94 (80%: 0.92–1.01) | 0.68 (80%: 0.56–0.76) |
-| Fable write / output vs Opus | 2.0 | 4.02 (80%: 3.94–4.07) | 4.34 write / 3.15 output |
-| Fable cache read vs Opus read | 1.0 | 2.01 (tied to API ratio) | 2.81 (80%: 1.48–4.17) |
+| 5m cache write (`cw5`) | 1.25 | 1.25 (tied) | 2.10 (80%: 1.99–2.87) |
+| cache read | 0.05 | 0.0314 (80%: 0.026–0.034) | 0.0370 (80%: 0.0323–0.0397) |
+| output | 5 | 7.17 (80%: 5.4–8.4) | 8.01 (80%: 7.27–8.65) |
+| Sonnet token vs Opus token | 0.5 | 0.93 (80%: 0.90–1.01) | 0.70 (80%: 0.60–0.76) |
+| Fable write / output vs Opus | 2.0 | 3.98 (80%: 3.91–4.05) | 4.37 write / 3.16 output |
+| Fable cache read vs Opus read | 1.0 | 1.99 (tied to API ratio) | 2.75 (80%: 1.40–4.08) |
 
-- **5m cache writes (`cw5`)** count about the same as 1h writes (`2.16` vs `2.0`, 80%: `2.00–3.05`),
+- **5m cache writes (`cw5`)** count about the same as 1h writes (`2.10` vs `2.0`, 80%: `1.99–2.87`),
   rather than `1.25` at API ratios.
 - **Opus cache reads** are consistently cheaper relative to writes than on the API (`~0.037` vs
   `0.05` when `write = 2`), while `output` is loosely identified (`~5–9×`). `fit-log`'s Opus
-  budget on Pro is `10.42M` input units per 5h (`9.6M` in `fit`).
+  budget on Pro is `10.41M` input units per 5h (`9.7M` in `fit`).
 - **Date confound resolved.** Adding Nov 16 Fable and Nov 22 Opus hit windows rejects a Nov 12
-  budget drop (`rms 11.82%` for `budget ×0.72` with `Fable = 1`, vs `2.93%` with Fable free;
-  freeing both gives `Fable ×1.98`, `budget ×0.98`).
+  budget drop (`rms 12.13%` for `budget ×0.73` with `Fable = 1`, vs `2.99%` with Fable free;
+  freeing both gives `Fable ×1.98`, `budget ×0.99`).
 - **Sonnet caveat.** In `fit`, Sonnet leans on a few clean windows (`Tue 11-10 20:58`, `Thu 11-26
-  01:13` and `Sun 11-29 23:55`, leverage `0.50`, `0.39` and `0.52`); `fit-log` measures Sonnet across
-  multiple windows at `×1.36` its API ratio (`0.68` Opus, 80%: `0.56–0.76` Opus).
+  01:13` and `Sun 11-29 23:55`, leverage `0.50`, `0.38` and `0.49`); `fit-log` measures Sonnet across
+  multiple windows at `×1.39` its API ratio (`0.70` Opus, 80%: `0.60–0.76` Opus).
 - **Fable cache reads.** In Fable's own token units (`1h write = 2`), `fit-log` gives Fable
-  `read = 0.0238` (80%: `0.0115–0.0404`) and `out = 5.84` (80%: `5.33–6.91`). The ratio of
-  Fable's `(read / write)` to Opus's `(read / write)` is `0.65` (Fable's read interval over Opus's
-  median read gives roughly `0.31–1.08`), spanning both the API half-read ratio (`0.50`) and flat
-  scaling (`1.00`, which also fits at `rms = 2.03pp`, `med = 0.70pp`, `Fable = 3.53× Opus`).
+  `read = 0.0232` (80%: `0.0108–0.0392`) and `out = 5.78` (80%: `5.24–6.80`). The ratio of
+  Fable's `(read / write)` to Opus's `(read / write)` is `0.63` (Fable's read interval over Opus's
+  median read gives roughly `0.29–1.05`), spanning both the API half-read ratio (`0.50`) and flat
+  scaling (`1.00`, which also fits at `rms = 2.01pp`, `med = 0.73pp`, `Fable = 3.53× Opus`).
 - **Credit table.** Claude Code's own table (see Method) gives Pro `10 000` credits per 5h and
   Opus 5.5 `1 833` credits per million tokens re-cached. So re-caching `1M` Opus tokens costs
   `18.3%` of the 5-hour limit, the same as a budget of `10.9M` input units at `write = 2`. The fits
-  give `19.2%` (`fit-log`, `10.42M`) to `20.8%` (`fit`, `9.6M`), within `5–14%`. The table puts
-  Sonnet 5.5 at `1 250 / 1 833 = 0.68` of Opus, the same as `fit-log`'s `0.68` (80%: `0.56–0.76`).
+  give `19.2%` (`fit-log`, `10.41M`) to `20.6%` (`fit`, `9.7M`), within `5–13%`. The table puts
+  Sonnet 5.5 at `1 250 / 1 833 = 0.68` of Opus, close to `fit-log`'s `0.70` (80%: `0.60–0.76`).
   It has no Fable entry.
 - **Weekly limit.** `1%` of the 7-day limit is `7.66%` of the 5-hour limit (80%: `7.56–7.75`,
-  `81` windows; `6.67–8.05` across the `9` weekly accounts), so a full 5-hour window uses `13.1%`
+  `82` windows; `6.67–8.05` across the `9` weekly accounts), so a full 5-hour window uses `13.1%`
   of the week and the week holds about `7.6` of them. The credit table has no weekly entry.
 
 ### Compaction
 
-- **Opus (`137` sessions / `268` compactions):** summary request averages `4.9K` input, `1.0K`
+- **Opus (`138` sessions / `269` compactions):** summary request averages `5.0K` input, `1.0K`
   cache write, `96%` context read, `6.8K` output (median `6.8K`); post-compaction request
-  (`n = 349`) has `48.7K` context (`36.1K` written); growth mean `2.24K` (median `1.28K`) per
+  (`n = 351`) has `48.7K` context (`36.3K` written); growth mean `2.24K` (median `1.28K`) per
   request; one compaction costs `133K` input units plus reading the context.
 - **Per-session post-compaction context (Opus):** `34%` of its variance is between sessions.
-  Shrunk with `k ≈ 1.9` (a session with two compactions counts about half its own median), `173`
-  sessions get their own value, `44.0K–54.8K` at `10/90%`; the other `762` replayed sessions use the median.
+  Shrunk with `k ≈ 2.0` (a session with two compactions counts about half its own median), `175`
+  sessions get their own value, `44.1K–54.7K` at `10/90%`; the other `772` replayed sessions use the median.
   Sessions that keep much more (e.g. one left at `~79K` by large web-scraping results) now compact
   as often in the replay as they really did; the overall optimum does not move.
 - **Fable (`10` sessions / `15` compactions):** summary request averages `5.3K` input, `1.2K`
@@ -266,30 +266,30 @@ consistency check, not an independent confirmation:
 ### Optimum
 
 **Use a trigger of `168K`–`200K` (window `201K`–`233K`).** The replay finds `150K`–`220K` within `1%`
-of the best, and its own error at the trigger in use is `1.5%`, so `180K` (the grid best) and `168K`
+of the best, and its own error at the trigger in use is `1.4%`, so `180K` (the grid best) and `168K`
 cannot be told apart. `250K` and above cost `1.7%` or more; never compacting, `17%`.
 
 | Model (sessions replayed) | flat range (`≤1%` of best) | grid best (window) | `168K` (`201K` window) | `270K` (`303K` window) |
 |---|---|---|---|---|
-| **Opus** (`935` sessions, `367` comps) | **150K–220K** (`+0.0–0.7%`) | 180K (`213K`, analytic 177K) | +0.3% | +2.4% |
-| **Fable** (`52` own sessions, `16` comps) | **160K–200K** (`≤1.2%`) | 168K (`201K`, analytic 231K) | +0.0% | +2.9% (API) / +2.0% (fit-log) |
+| **Opus** (`947` sessions, `368` comps) | **150K–220K** (`+0.0–0.7%`) | 180K (`213K`, analytic 176K) | +0.3% | +2.5% |
+| **Fable** (`52` own sessions, `16` comps) | **160K–200K** (`≤1.2%`) | 168K (`201K`, analytic 233K) | +0.0% | +2.9% (API) / +2.0% (fit-log) |
 
-- **Opus:** Resampling the fitted weights (`500` `fit-log` samples) and the `935` sessions together,
-  the grid best is `170K / 180K / 190K` at `10/50/90%`; `168K` and `200K` each cost
-  `0.1 / 0.3 / 0.6%` over the optimum and `270K` costs `1.8 / 2.5 / 3.1%`. This excludes the
-  simulator's `1.5%` error. Across the 5 weekly cohorts (`10-27` to `11-24`), the best trigger is
-  `150K`, `180K`, `180K`, `170K` and `220K`, and `200K` is within `1.0%` of each cohort's best. Under
+- **Opus:** Resampling the fitted weights (`500` `fit-log` samples) and the `947` sessions together,
+  the grid best is `170K / 180K / 190K` at `10/50/90%`; `168K` costs
+  `0.1 / 0.3 / 0.6%` over the optimum, `200K` `0.0 / 0.3 / 0.6%` and `270K` `1.9 / 2.5 / 3.1%`. This excludes the
+  simulator's `1.4%` error. Across the 5 full weekly cohorts (`10-27` to `11-24`), the best trigger is
+  `150K`, `180K`, `180K`, `170K` and `220K`, and `200K` is within `1.1%` of each cohort's best (the `12-01` cohort has `3` sessions so far). Under
   API weights the grid best is `150K` (`140K–160K` within `0.2%`; `168K` is `+0.6%`, `270K` is
-  `+6.2%`).
+  `+6.1%`).
 - **Fable:** Now has `16` auto compactions of its own (`≥10`) and replays its own sessions using
-  `fit-log`'s Fable weights (`[1, 2.16, 2, 0.0238, 5.84]`). The best trigger is `168K` / `170K` / `300K`
-  at `10/50/90%` of `495` joint weight-and-session draws (`168K` costs `0.0 / 0.1 / 1.7%` over the
-  optimum, `200K` `0.1 / 1.3 / 2.7%`, `270K` `0.5 / 2.3 / 5.0%`; its `1.5%` simulator error and
+  `fit-log`'s Fable weights (`[1, 2.10, 2, 0.0232, 5.78]`). The best trigger is `168K` / `170K` / `300K`
+  at `10/50/90%` of `495` joint weight-and-session draws (`168K` costs `0.0 / 0.1 / 1.8%` over the
+  optimum, `200K` `0.1 / 1.3 / 2.7%`, `270K` `0.5 / 2.3 / 5.0%`; its `1.4%` simulator error and
   `16` compactions make it the least certain). (The earlier `250K` recommendation came from replaying Opus sessions
   assuming Fable's half-price API read ratio; on Fable's own higher-growth sessions and fitted
   weights, `250K` costs `+1.6%`.)
 - **Sonnet & Haiku:** `<10` measured auto compactions, so both replay the Opus sessions, Sonnet
-  at `fit-log`'s `×1.36` its API ratio (`0.68` Opus per token; one compaction `90K` units) and
+  at `fit-log`'s `×1.39` its API ratio (`0.70` Opus per token; one compaction `92K` units) and
   Haiku at its API ratios (`Sonnet` optimum `150K–220K`, `Haiku` `90K` due to its `5×` rate above
   `100K`).
 
@@ -308,7 +308,7 @@ their findings differ:
 | [claude-meter](https://github.com/abhishekray07/claude-meter) | Proxy capturing rate-limit headers | API price fits best |
 | [Medium write-up (Sep 2026)](https://medium.com/@oleksandrslobodianiuk/i-measured-the-claude-max-meter-here-is-what-a-token-actually-weighs-d3385a226d7c) | Controlled `claude -p` runs | about 1/19 of input |
 
-Here a cache read is `0.0368` of an uncached input token (about 1/27), inside that range.
+Here a cache read is `0.0370` of an uncached input token (about 1/27), inside that range.
 
 Other tools replay transcripts to pick the auto-compact trigger, pricing tokens at API rates
 (Ration also calibrates roughly against the 5-hour meter):

@@ -41,13 +41,13 @@ SYSTEM = 14.3e3  # system prompt + tools: what a cold resume after compaction st
 NAMES = {m: k.capitalize() for k, m in MODELS.items()}
 MIN_COMPACTIONS = 10  # measured compactions a model needs for its own sessions to be replayed
 
-FITTED_W = [1, 2.16, 2, 0.0368, 8.04]  # input, 5m write, 1h write, read, output (per Opus token, fit-log)
+FITTED_W = [1, 2.10, 2, 0.0370, 8.01]  # input, 5m write, 1h write, read, output (per Opus token, fit-log)
 FITTED_MODEL_W: dict[str, list[float]] = {
-    MODELS["fable"]: [1, 2.16, 2, 0.0238, 5.84],
+    MODELS["fable"]: [1, 2.10, 2, 0.0232, 5.78],
 }  # per-model fitted weights in that model's own tokens (fit-log)
 FITTED_FACTOR: dict[str, float] = {
-    MODELS["sonnet"]: 1.36,
-}  # fit-log: one factor on the model's API price ratios to Opus (Sonnet x1.36 = 0.68 Opus per token)
+    MODELS["sonnet"]: 1.39,
+}  # fit-log: one factor on the model's API price ratios to Opus (Sonnet x1.39 = 0.70 Opus per token)
 
 
 def ctx(r):
