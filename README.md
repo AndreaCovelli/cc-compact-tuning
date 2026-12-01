@@ -285,33 +285,51 @@ consistency check, not an independent confirmation:
 
 ### Optimum
 
+Replayed with idle compaction at `130K` (`--idle-threshold 130000`, the setting in use).
+
 **Use a trigger of `168K`–`200K` (window `201K`–`233K`).** The replay finds `150K`–`220K` within `1%`
-of the best, and its own error at the trigger in use is `1.4%`, so `180K` (the grid best) and `168K`
-cannot be told apart. `250K` and above cost `1.7%` or more; never compacting, `17%`.
+of the best, and its own error at the trigger in use is `1.4%`, so `190K` (the grid best) and `168K`
+cannot be told apart. `250K` and above cost `1.6%` or more; never compacting, `14%`.
 
 | Model (sessions replayed) | flat range (`≤1%` of best) | grid best (window) | `168K` (`201K` window) | `270K` (`303K` window) |
 |---|---|---|---|---|
-| **Opus** (`947` sessions, `368` comps) | **150K–220K** (`+0.0–0.7%`) | 180K (`213K`, analytic 176K) | +0.3% | +2.5% |
-| **Fable** (`52` own sessions, `16` comps) | **160K–200K** (`≤1.2%`) | 168K (`201K`, analytic 233K) | +0.0% | +2.9% (API) / +2.0% (fit-log) |
+| **Opus** (`947` sessions, `368` comps) | **150K–220K** (`+0.0–0.6%`) | 190K (`223K`, analytic 176K) | +0.5% | +2.2% |
+| **Fable** (`52` own sessions, `16` comps) | **150K–200K** (`≤1.2%`) | 168K (`201K`, analytic 233K) | +0.0% | +1.8% (API) / +1.0% (fit-log) |
 
 - **Opus:** Resampling the fitted weights (`500` `fit-log` samples) and the `947` sessions together,
-  the grid best is `170K / 180K / 190K` at `10/50/90%`; `168K` costs
-  `0.1 / 0.3 / 0.6%` over the optimum, `200K` `0.0 / 0.3 / 0.6%` and `270K` `1.9 / 2.5 / 3.1%`. This excludes the
-  simulator's `1.4%` error. Across the 5 full weekly cohorts (`10-27` to `11-24`), the best trigger is
-  `150K`, `180K`, `180K`, `170K` and `220K`, and `200K` is within `1.1%` of each cohort's best (the `12-01` cohort has `3` sessions so far). Under
-  API weights the grid best is `150K` (`140K–160K` within `0.2%`; `168K` is `+0.6%`, `270K` is
-  `+6.1%`).
+  the grid best is `180K / 190K / 190K` at `10/50/90%`; `168K` costs `0.2 / 0.5 / 0.8%` over the
+  optimum, `180K` (the trigger in use) `0.1%`, `200K` `0.0 / 0.3 / 0.5%` and `270K`
+  `1.7 / 2.2 / 2.8%`. This excludes the simulator's `1.4%` error. Across the 5 full weekly cohorts
+  (`10-27` to `11-24`), the best trigger is `150K`, `180K`, `200K`, `200K` and `200K`, and `200K` is
+  within `1.2%` of each cohort's best (the `12-01` cohort has `3` sessions so far). Under API
+  weights the grid best is `150K` (`140K–160K` within `0.3%`; `168K` is `+0.8%`, `270K` is `+5.8%`).
 - **Fable:** Now has `16` auto compactions of its own (`≥10`) and replays its own sessions using
-  `fit-log`'s Fable weights (`[1, 2.10, 2, 0.0232, 5.78]`). The best trigger is `168K` / `170K` / `300K`
-  at `10/50/90%` of `495` joint weight-and-session draws (`168K` costs `0.0 / 0.1 / 1.8%` over the
-  optimum, `200K` `0.1 / 1.3 / 2.7%`, `270K` `0.5 / 2.3 / 5.0%`; its `1.4%` simulator error and
-  `16` compactions make it the least certain). (The earlier `250K` recommendation came from replaying Opus sessions
-  assuming Fable's half-price API read ratio; on Fable's own higher-growth sessions and fitted
-  weights, `250K` costs `+1.6%`.)
+  `fit-log`'s Fable weights (`[1, 2.10, 2, 0.0232, 5.78]`). The best trigger is `160K` / `170K` / `300K`
+  at `10/50/90%` of `495` joint weight-and-session draws (`168K` costs `0.0 / 0.2 / 2.2%` over the
+  optimum, `200K` `0.2 / 1.5 / 3.0%`, `270K` `0.2 / 1.4 / 4.0%`; its `1.4%` simulator error and
+  `16` compactions make it the least certain). (The earlier `250K` recommendation came from replaying
+  Opus sessions assuming Fable's half-price API read ratio; on Fable's own higher-growth sessions and
+  fitted weights, `250K` costs `+1.6%`.)
 - **Sonnet & Haiku:** `<10` measured auto compactions, so both replay the Opus sessions, Sonnet
   at `fit-log`'s `×1.39` its API ratio (`0.70` Opus per token; one compaction `92K` units) and
   Haiku at its API ratios (`Sonnet` optimum `150K–220K`, `Haiku` `90K` due to its `5×` rate above
   `100K`).
+
+### Idle compaction
+
+- **Observed.** `19` of Opus's `368` auto compactions since the switch were idle ones (Fable: `1` of
+  `16`), the smallest at `136K`. At or above that context, sessions stayed open through `17` of `26`
+  idle gaps that were followed by another request, but only `2` of `165` session ends: finished
+  sessions are almost always closed, so idle compaction rarely writes a summary nobody reads.
+- **Threshold.** The idle threshold barely matters for usage. On Opus, every threshold from `100K` to
+  off is within `0.1%` of the best at its own best trigger. The best is `150K` with a `190K` trigger
+  (`110K / 150K / 170K` at `10/50/90%` of the bootstrap), and `130K` costs `0.0 / 0.0 / 0.1%` over
+  it. Under API weights the best is `100K` with a `150K` trigger. Fable's best is `100K` (`130K` is
+  `+0.3%`), on `2` known gaps.
+- **Effect on the trigger.** Modelling idle compaction moves Opus's grid best from `180K` to `190K`
+  (`180K` is `+0.1%`) and cuts the cost of never compacting from `+17%` to `+14%`, since sessions
+  that idle are compacted anyway. Without it, the replay charged a cold rewrite after each real
+  idle compaction, which had not happened.
 
 ## Related work
 
