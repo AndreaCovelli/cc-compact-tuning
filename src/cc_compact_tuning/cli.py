@@ -42,6 +42,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         metavar=("INPUT", "CW5", "CW1", "READ", "OUTPUT"),
         help="usage weights per Opus token category (default: fitted weights for the chosen model)",
     )
+    r.add_argument(
+        "--idle-threshold",
+        type=int,
+        default=int(replay.IDLE_DEFAULT),
+        metavar="N",
+        help="context at which an idle session is compacted, as CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS"
+        " (default: Claude Code's 200000; below 100000 raised to it; 0: idle compaction off)",
+    )
     lg = sub.add_parser("fit-log", help="fit the usage weights to the status line's rate-limit log")
     lg.add_argument("log", nargs="?", type=Path, help="log file (default: the status line's)")
     lg.add_argument("--synthetic", action="store_true", help="fit a log made from known weights instead")
@@ -57,6 +65,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     elif a.cmd == "fit":
         fit.report(st, s.data_dir, a.bootstrap)
     elif a.cmd == "replay":
-        replay.report(st, s.data_dir, a.weights, MODELS[a.model])
+        idle = max(a.idle_threshold, 100_000) if a.idle_threshold > 0 else replay.IDLE_OFF
+        replay.report(st, s.data_dir, a.weights, MODELS[a.model], idle)
     elif a.cmd == "fit-log":
         fit_log.report(st, s.data_dir, a.log or s.rate_log, a.synthetic)

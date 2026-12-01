@@ -19,15 +19,28 @@ Tokens are weighed either with per-model fitted weights from `fit-log` (when ava
 (`FITTED_W`); the API comparison uses the API ratios alone. A model with fewer than MIN_COMPACTIONS
 measured compactions is replayed on the Opus sessions instead.
 
+Idle compaction: about an hour after a session's last request, while the 1-hour cache is still warm,
+Claude Code compacts an open session whose context has reached its idle threshold, so the next
+message sends a summary instead of rewriting the cold context. A real idle compaction is one the
+transcript marks `idle`, or, for records collected before that flag, one 50-60 minutes after the
+session's previous request. The replay undoes real idle compactions like auto ones, and at each
+idle threshold compacts after every idle gap (and session end) where the session was open: known
+where the context reached the smallest real idle compaction (it fired, or the session was closed),
+drawn elsewhere, with a fixed seed per session, at the open rate observed for gaps (followed by
+another request) and for session ends. A simulated idle compaction charges a summary request reading
+the context, and the next request restarts at the post-compaction context and write.
+
 The replay at the trigger actually in use does not reproduce the real usage exactly; that gap is
 printed and bounds how finely triggers can be told apart. The bootstrap resamples the fitted weights
 and the sessions together; it does not cover that gap or extrapolation beyond observed triggers.
 """
 
+import bisect
 import collections
 import datetime as dt
 import itertools
 import statistics as st
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -40,6 +53,11 @@ OPUS = MODELS["opus"]
 SYSTEM = 14.3e3  # system prompt + tools: what a cold resume after compaction still reads
 NAMES = {m: k.capitalize() for k, m in MODELS.items()}
 MIN_COMPACTIONS = 10  # measured compactions a model needs for its own sessions to be replayed
+IDLE_AFTER = 53 * 60  # idle time after which Claude Code compacts an open session (seen at 54-55 min)
+IDLE_WINDOW = (50 * 60, 60 * 60)  # a compaction this long after the previous request, without a flag, is idle
+IDLE_OFF = np.inf
+IDLE_DEFAULT = 200e3  # Claude Code's default idle threshold
+IDLE_GRID = (*(100e3 + 10e3 * i for i in range(11)), IDLE_OFF)  # 100K is Claude Code's lowest
 
 FITTED_W = [1, 2.10, 2, 0.0370, 8.01]  # input, 5m write, 1h write, read, output (per Opus token, fit-log)
 FITTED_MODEL_W: dict[str, list[float]] = {
@@ -179,32 +197,89 @@ def measure_all(S: Store) -> dict[str, dict]:
     return out
 
 
-def simulate(main, comps, trigger, M):
-    """Replay each session with compaction at `trigger` instead of where it happened. After a
-    compaction the context restarts at the session's own (shrunk) post-compaction context and write
-    when measured, else at the medians over all sessions."""
+def end(r):
+    return r.get("t_end", r["t"])
+
+
+def is_idle(c, prev):
+    """Whether compaction `c` was an idle one: its flag, else 50-60 minutes after request `prev`."""
+    if "idle" in c:
+        return bool(c["idle"])
+    return prev is not None and IDLE_WINDOW[0] < c["t"] - end(prev) < IDLE_WINDOW[1]
+
+
+def idle_open(main, comps, seed=0):
+    """Whether each session was open (and the machine awake) through each idle gap and session end,
+    as {session: {request index: open}}, and the counts behind it. Known where the context after the
+    request reached the smallest real idle compaction: open if one fired, closed if not. Elsewhere
+    drawn at the open rate of the known gaps (or session ends), or open when none is known."""
+    opps, idle_pre = {}, []
+    for sid, rs in main.items():
+        ts = [r["t"] for r in rs]
+        idle_t = []
+        for c in comps.get(sid, []):
+            i = bisect.bisect_left(ts, c["t"])
+            if is_idle(c, rs[i - 1] if i else None):
+                idle_t.append(c["t"])
+                if c.get("pre"):
+                    idle_pre.append(c["pre"])
+        o = []
+        for i, r in enumerate(rs):
+            nxt = rs[i + 1]["t"] if i + 1 < len(rs) else np.inf
+            if nxt - end(r) > IDLE_AFTER:
+                fired = any(end(r) < t < nxt for t in idle_t)
+                o.append((i, "gap" if nxt < np.inf else "end", ctx(r) + r["out"], fired))
+        opps[sid] = o
+    cmin = min(idle_pre, default=np.inf)
+    n = {k: [0, 0] for k in ("gap", "end")}  # [fired, known]
+    for o in opps.values():
+        for _, kind, c, fired in o:
+            if fired or c >= cmin:
+                n[kind][0] += fired
+                n[kind][1] += 1
+    rate = {k: f / m if m else 1.0 for k, (f, m) in n.items()}
+    open_ = {}
+    for sid, o in opps.items():
+        rng = np.random.default_rng([seed, zlib.crc32(sid.encode())])
+        open_[sid] = {i: fired or (c < cmin and bool(rng.random() < rate[kind])) for i, kind, c, fired in o}
+    unknown = sum(c < cmin and not fired for o in opps.values() for _, _, c, fired in o)
+    return open_, dict(n_idle=len(idle_pre), cmin=cmin, n=n, rate=rate, unknown=unknown)
+
+
+def simulate(main, comps, trigger, M, idle=IDLE_OFF, open_=None):
+    """Replay each session with compaction at `trigger` instead of where it happened, and idle
+    compaction at `idle` after the gaps where `open_` has the session open. After a compaction the
+    context restarts at the session's own (shrunk) post-compaction context and write when measured,
+    else at the medians over all sessions."""
     reqs, done = [], []
     for sid, rs in main.items():
         bts = [c["t"] for c in comps.get(sid, [])]
+        so = (open_ or {}).get(sid, {})
         post = M.get("post_s", {}).get(sid, M["post"])
         postw = min(M.get("postw_s", {}).get(sid, M["postw"]), post)
-        off, prev, prevcf = 0.0, None, None
-        for r in rs:
+        off, prev, prevcf, idled = 0.0, None, None, False
+        for i, r in enumerate(rs):
             c = ctx(r)
             cw = r["cw5"] + r["cw1"]
             if prev is not None and any(prev["t"] < b < r["t"] for b in bts):
                 off = prevcf + M["g"] - c  # the real compaction does not happen here
                 cw = min(cw, M["g"])
             cf = max(c + off, min(c, SYSTEM))
-            if cf > trigger:
+            if idled:  # compacted while idle: restart where a compaction leaves the session
+                off = post - c
+                cf, cw = post, postw
+            elif cf > trigger:
                 done.append(cf - M["g"])
                 off = post - c
                 cf, cw = post, postw
-            if prev is not None and r["t"] - prev["t"] > 3600 and cw > 20e3:
+            if not idled and prev is not None and r["t"] - prev["t"] > 3600 and cw > 20e3:
                 cw = max(cf - SYSTEM, 0.0)  # cold cache: rewrite all of it
             else:
                 cw = min(cw, max(cf - r["inp"], 0.0))
             reqs.append((r["inp"], cw, max(cf - cw - r["inp"], 0.0), r["out"], r["t"]))
+            idled = bool(so.get(i)) and cf + r["out"] >= idle
+            if idled:
+                done.append(cf + r["out"])
             prev, prevcf = r, cf
     return reqs, done
 
@@ -246,15 +321,21 @@ SHOWN = (60e3, 80e3, 100e3, 120e3, 140e3, 150e3, 160e3, 168e3, 180e3, 190e3, 200
 SHOWN += (300e3, 400e3, 1e12)
 
 
-def session_curves(main_, comps, M, model=OPUS):
+def session_curves(main_, comps, M, model=OPUS, idles=(IDLE_OFF,), open_=None):
     """Opus-equivalent token totals [input, cache write, cache read, output] of each session at every
-    trigger in GRID, shape (sessions, len(GRID), 4). Sessions replay independently, so the totals of
-    any subset or resample of them just add up."""
-    A = np.empty((len(main_), len(GRID), 4))
+    idle threshold in `idles` and trigger in GRID, shape (sessions, len(idles), len(GRID), 4), or
+    (sessions, len(GRID), 4) for a single idle threshold. Sessions replay independently, so the
+    totals of any subset or resample of them just add up."""
+    A = np.empty((len(main_), len(idles), len(GRID), 4))
     for i, (sid, rs) in enumerate(main_.items()):
-        for j, t in enumerate(GRID):
-            A[i, j] = totals(*simulate({sid: rs}, comps, t, M), M, model)
-    return A
+        never_open = not any((open_ or {}).get(sid, {}).values())
+        for k, idle in enumerate(idles):
+            if never_open and k:
+                A[i, k] = A[i, 0]  # idle compaction never fires: the same at every threshold
+                continue
+            for j, t in enumerate(GRID):
+                A[i, k, j] = totals(*simulate({sid: rs}, comps, t, M, idle, open_), M, model)
+    return A[:, 0] if len(idles) == 1 else A
 
 
 def curve(A):
@@ -267,6 +348,10 @@ def pct(x):
 
 def label(t):
     return "never" if t > 1e9 else f"{t / 1e3:.0f}K"
+
+
+def idle_label(t):
+    return "off" if t == IDLE_OFF else f"{t / 1e3:.0f}K"
 
 
 def workload(S: Store, model: str = OPUS):
@@ -296,9 +381,12 @@ def _boot_weights(data_dir: Path, model: str, use_model_w: bool) -> tuple[list[l
     return None
 
 
-def report(S: Store, data_dir: Path, fitted: list[float] | None = None, model: str = OPUS) -> None:
-    """Measure compactions, then replay at every trigger in GRID under fitted and API weights,
-    under every bootstrap sample of the fit (if `fit` or `fit-log` has saved one), and week by week."""
+def report(
+    S: Store, data_dir: Path, fitted: list[float] | None = None, model: str = OPUS, idle: float = IDLE_DEFAULT
+) -> None:
+    """Measure compactions, then replay at every trigger in GRID, with idle compaction at `idle`,
+    under fitted and API weights, under every bootstrap sample of the fit (if `fit` or `fit-log` has
+    saved one), and week by week; then sweep the idle threshold over IDLE_GRID."""
     source, M = workload(S, model)
     name, src = NAMES.get(model, model), NAMES.get(source, source)
     if source != model:
@@ -329,10 +417,17 @@ def report(S: Store, data_dir: Path, fitted: list[float] | None = None, model: s
     fitted_w = list(FITTED_MODEL_W[model] if use_model_w else (FITTED_W if fitted is None else fitted))
 
     main_, side, comps = sessions(S, source)
+    open_, io = idle_open(main_, comps)
     print(
         f"\nmain-thread {src} requests {sum(map(len, main_.values()))} in"
-        f" {len(main_)} sessions, {sum(map(len, comps.values()))} auto compactions; subagent requests"
-        f" {len(side)} (left out: the same in every scenario)"
+        f" {len(main_)} sessions, {sum(map(len, comps.values()))} auto compactions ({io['n_idle']} idle);"
+        f" subagent requests {len(side)} (left out: the same in every scenario)"
+    )
+    (gf, gk), (ef, ek) = io["n"]["gap"], io["n"]["end"]
+    known = f"from {label(io['cmin'])} context" if io["n_idle"] else "none known: assumed open"
+    print(
+        f"idle compaction at {idle_label(idle)}: sessions open through idle gaps {gf}/{gk} and session"
+        f" ends {ef}/{ek} ({known}); {io['unknown']} below that drawn at those rates"
     )
     ratio = ", ".join(f"{x:.3g}" for x in price_ratio(model))
     long_ = ""
@@ -351,14 +446,18 @@ def report(S: Store, data_dir: Path, fitted: list[float] | None = None, model: s
 
     actual = [(r["inp"], r["cw5"] + r["cw1"], r["cr"], r["out"], r["t"]) for rs in main_.values() for r in rs]
     c_pres = [c["pre"] for cs in comps.values() for c in cs]
-    A_api = session_curves(main_, comps, M, model)
+    idles = sorted({*IDLE_GRID, idle})
+    ki = idles.index(idle)
+    A4_api = session_curves(main_, comps, M, model, idles, open_)
+    A_api = A4_api[:, ki]
     C_api = curve(A_api)
     tact_api = totals(actual, c_pres, M, model)
     if use_model_w:
-        A_fit = session_curves(main_, comps, M, OPUS)
+        A4_fit = session_curves(main_, comps, M, OPUS, idles, open_)
+        A_fit = A4_fit[:, ki]
         C_fit, tact_fit = curve(A_fit), totals(actual, c_pres, M, OPUS)
     else:
-        A_fit = A_api  # a fitted factor scales every category alike: the optimum and percentages stay put
+        A4_fit, A_fit = A4_api, A_api  # a fitted factor scales every category alike: percentages stay put
         C_fit, tact_fit = {t: factor * v for t, v in C_api.items()}, factor * tact_api
 
     scenarios = [
@@ -395,17 +494,21 @@ def report(S: Store, data_dir: Path, fitted: list[float] | None = None, model: s
     boot = _boot_weights(data_dir, model, use_model_w) if fitted is None else None
     if boot is not None:
         ws_boot, boot_api = boot
-        A_b = A_api if boot_api and use_model_w else A_fit
+        A_b = A4_api if boot_api and use_model_w else A4_fit
         flat, n = A_b.reshape(len(A_b), -1), len(A_b)
         rng = np.random.default_rng(0)
         i168, i200, i270 = (GRID.index(t) for t in (168e3, 200e3, 270e3))
-        opt, pen = [], []
+        opt, pen, opt_idle, pen_idle = [], [], [], []
         for w_b in ws_boot:
-            tot = (np.bincount(rng.integers(0, n, n), minlength=n) @ flat).reshape(len(GRID), 4)
-            cost = weigh(tot, w_b)
+            tot = (np.bincount(rng.integers(0, n, n), minlength=n) @ flat).reshape(len(idles), len(GRID), 4)
+            cost4 = weigh(tot, w_b)
+            cost = cost4[ki]
             b = int(np.argmin(cost))
             opt.append(GRID[b])
             pen.append([100 * (cost[i] / cost[b] - 1) for i in (i168, i200, i270)])
+            bi, _ = np.unravel_index(np.argmin(cost4), cost4.shape)
+            opt_idle.append(idles[bi])
+            pen_idle.append(100 * (cost.min() / cost4.min() - 1))
         pen = np.array(pen)
         print(
             f"\nover {len(ws_boot)} bootstrap draws (fitted weights and sessions resampled together):"
@@ -413,6 +516,12 @@ def report(S: Store, data_dir: Path, fitted: list[float] | None = None, model: s
         )
         for k, name in enumerate(("168K", "200K", "270K (300K window)")):
             print(f"   cost of {name} over the optimum: {' / '.join(f'{x:.1f}%' for x in pct(pen[:, k]))}")
+        print(
+            f"   best idle threshold (with the trigger) 10/50/90% ="
+            f" {' / '.join(map(idle_label, pct(opt_idle)))};"
+            f" cost of {idle_label(idle)} at its best trigger over that:"
+            f" {' / '.join(f'{x:.1f}%' for x in pct(pen_idle))}"
+        )
 
     # Stability: sessions grouped by the week they started.
     print("\nby week the session started, fitted weights:")
@@ -435,3 +544,23 @@ def report(S: Store, data_dir: Path, fitted: list[float] | None = None, model: s
                 for t in (130e3, 150e3, 168e3, 200e3, 270e3)
             )
         )
+
+    # Idle threshold: every threshold in IDLE_GRID against the triggers, relative to the joint best.
+    cols = (150e3, 168e3, 180e3, 200e3, 220e3)
+    for wname, w, A4 in (("fitted", fitted_w, A4_fit), ("API", API_W, A4_api)):
+        cost4 = weigh(A4.sum(0), w)
+        bi, bj = np.unravel_index(np.argmin(cost4), cost4.shape)
+        print(
+            f"\nidle threshold, {wname} weights:"
+            f" best {idle_label(idles[bi])} with a {label(GRID[bj])} trigger"
+        )
+        if wname == "API":
+            continue
+        print("   idle    " + "".join(f"{label(t):>8s}" for t in cols) + "   best trigger")
+        for k, t_idle in enumerate(idles):
+            row = 100 * (cost4[k] / cost4[bi, bj] - 1)
+            print(
+                f"   {idle_label(t_idle):>5s}  "
+                + "".join(f"{row[GRID.index(t)]:+7.1f}%" for t in cols)
+                + f"   {label(GRID[int(np.argmin(row))])} ({row.min():+.1f}%)"
+            )

@@ -263,3 +263,76 @@ def test_report_bootstraps_weights_and_sessions_together_and_prints_the_simulato
     assert "over 2 bootstrap draws (fitted weights and sessions resampled together)" in out
     assert "cost of 200K over the optimum" in out
     assert re.search(r"% vs actual, the simulator's error", out)
+
+
+def idle_session():
+    """Grows to 152K, idles 2 hours, then goes on: one idle gap and a session end."""
+    rs = [request(60.0 * i, cr=130e3 + 2e3 * i, cw1=2e3, out=500) for i in range(11)]
+    rs.append(request(600 + 7200, cr=10e3, cw1=142e3, out=500))  # cold cache: rewrites it all
+    return {"s": rs}
+
+
+def test_a_compaction_is_idle_by_its_flag_else_by_the_time_since_the_last_request():
+    prev = request(0)
+    assert replay.is_idle(dict(t=10, idle=True), prev) and not replay.is_idle(dict(t=3300, idle=False), prev)
+    assert replay.is_idle(dict(t=3300), prev) and not replay.is_idle(dict(t=600), prev)
+    assert not replay.is_idle(dict(t=3300), None)
+
+
+def test_an_open_session_compacts_while_idle_instead_of_rewriting_the_cold_cache():
+    s = idle_session()
+    cold, done = replay.simulate(s, {}, 1e12, M, idle=100e3, open_={"s": {10: False}})
+    assert done == [] and cold[11][1] == pytest.approx(152e3 - replay.SYSTEM)
+    warm, done = replay.simulate(s, {}, 1e12, M, idle=100e3, open_={"s": {10: True}})
+    assert done == [152e3 + 500]  # the summary reads the context the idle session was left with
+    assert (warm[11][1], warm[11][1] + warm[11][2]) == (M["postw"], M["post"])
+    below, done = replay.simulate(s, {}, 1e12, M, idle=160e3, open_={"s": {10: True}})
+    assert done == [] and below == cold
+
+
+def test_an_idle_compaction_at_a_session_end_only_costs_its_summary():
+    s = {"s": idle_session()["s"][:11]}
+    reqs, done = replay.simulate(s, {}, 1e12, M, idle=100e3, open_={"s": {10: True}})
+    assert done == [152e3 + 500] and reqs == replay.simulate(s, {}, 1e12, M)[0]
+
+
+def test_open_state_is_known_from_real_idle_compactions_and_drawn_below_them():
+    fired = idle_session()["s"]  # idle compaction at 150.5K fires in its gap
+    closed = [request(r["t"], cr=r["cr"] + 10e3, cw1=r["cw1"], out=500) for r in fired]  # 160K, no compaction
+    low = [request(60.0 * i, cr=50e3, out=500) for i in range(3)]  # ends at 50K: unknown
+    main_ = {"a": fired, "b": closed, "c": low}
+    comps = {"a": [dict(t=600 + 3300, pre=150_500, idle=True)]}
+    open_, io = replay.idle_open(main_, comps)
+    assert io["cmin"] == 150_500 and io["n"] == {"gap": [1, 2], "end": [0, 2]} and io["unknown"] == 1
+    assert open_["a"] == {10: True, 11: False} and open_["b"] == {10: False, 11: False}
+    assert open_["c"] == {2: False}  # drawn at the session-end rate, 0/2
+    assert replay.idle_open(main_, comps)[0] == open_  # the same draws every run
+
+
+def test_without_real_idle_compactions_every_session_is_assumed_open():
+    open_, io = replay.idle_open(idle_session(), {})
+    assert (
+        io["n_idle"] == 0 and io["rate"] == {"gap": 1.0, "end": 1.0} and open_ == {"s": {10: True, 11: True}}
+    )
+
+
+def test_session_curves_sweep_idle_thresholds():
+    main_ = idle_session() | {"t": [request(0, cr=50e3)]}
+    open_ = {"s": {10: True, 11: True}, "t": {0: False}}
+    idles = (120e3, 160e3, replay.IDLE_OFF)
+    A = replay.session_curves(main_, {}, M, idles=idles, open_=open_)
+    assert A.shape == (2, 3, len(replay.GRID), 4)
+    assert (A[1, 0] == A[1, 2]).all() and not (A[0, 0] == A[0, 2]).all()
+    for k, idle in enumerate(idles):
+        assert A[:, k].sum(0)[-1] == pytest.approx(
+            replay.totals(*replay.simulate(main_, {}, 1e12, M, idle, open_), M)
+        )
+
+
+def test_report_sweeps_the_idle_threshold(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(replay, "MIN_COMPACTIONS", 3)
+    replay.report(compacting_store(replay.OPUS), tmp_path, fitted=list(replay.API_W), idle=130e3)
+    out = capsys.readouterr().out
+    assert "idle compaction at 130K: sessions open through idle gaps" in out
+    assert re.search(r"idle threshold, fitted weights: best \w+ with a \w+ trigger", out)
+    assert re.search(r"^ +off +[+-]", out, re.M) and re.search(r"^ +130K +[+-]", out, re.M)

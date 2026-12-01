@@ -99,3 +99,28 @@ def test_collect_keeps_records_of_deleted_transcripts(tmp_path):
     assert collect.collect(root, log, st) == 0
     assert "m1" in st["requests"] and "hit-1" in st["hits"]
     assert list(st["rate_limits"]) == ["1\ts\topus\t40\t2\t10\t3"]
+
+
+def test_an_idle_notice_marks_the_compaction_before_it(tmp_path, empty_store):
+    root = tmp_path / "projects"
+
+    def boundary(uuid, t):
+        md = dict(trigger="auto", preTokens=150_000, postTokens=14_000)
+        return dict(
+            type="system", subtype="compact_boundary", uuid=uuid, timestamp=iso(t), compactMetadata=md
+        )
+
+    notice = dict(
+        type="system",
+        subtype="informational",
+        uuid="n-1",
+        timestamp=iso(T0 + 3300.3),
+        content="Compacted while idle, before the prompt cache expired · turn off with ...",
+    )
+    quoted = assistant("m2", T0 + 9000, out=5)  # a reply quoting the notice is not one
+    quoted["message"]["content"] = [dict(type="text", text="Compacted while idle, before the prompt cache")]
+    records = [assistant("m1", T0, out=5), boundary("cb-idle", T0 + 3300), notice]
+    records += [boundary("cb-auto", T0 + 9000), quoted]
+    collect.scan(write_jsonl(root / "proj" / "s.jsonl", records), root, empty_store)
+    C = empty_store["compactions"]
+    assert C["cb-idle"]["idle"] is True and C["cb-auto"]["idle"] is False

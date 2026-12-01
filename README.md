@@ -26,6 +26,7 @@ uv run --locked cc-compact-tuning fit --bootstrap 1000   # weights from those wi
 uv run --locked cc-compact-tuning replay              # compaction cost, trigger replay, optimum
 uv run --locked cc-compact-tuning replay --weights 1 1.25 2 0.05 5   # with other weights
 uv run --locked cc-compact-tuning replay --model fable   # priced as fable, sonnet or haiku
+uv run --locked cc-compact-tuning replay --idle-threshold 130000   # your CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS
 uv run --locked cc-compact-tuning fit-log             # weights from the status line's rate-limit log
 uv run --locked cc-compact-tuning fit-log --synthetic # check that fit on a log made from known weights
 ```
@@ -173,6 +174,23 @@ yours is elsewhere. The data directory is outside the repository: it holds your 
   between the replay at `168K` and actual usage (`-1.4%` on Opus), nor extrapolation beyond observed
   compaction triggers: nearly all sessions ran at about `168K`, so triggers far from it are
   simulated, not observed.
+- **Idle compaction.** About an hour after a session's last request, while the 1-hour cache is
+  still warm, Claude Code compacts an open session whose context has reached
+  `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` (default `200K`, lowest `100K`), so the next message sends
+  a summary instead of rewriting the cold context. `collect` marks a compaction `idle` when the
+  transcript's next line is the `Compacted while idle` notice; records collected before that use
+  the gap rule (`50–60` minutes after the session's previous request, `IDLE_WINDOW`), which matched
+  every notice. The replay undoes real idle compactions like auto ones, then, at the idle threshold
+  given by `--idle-threshold` (default `200000`, `0` off), compacts after each idle gap (`≥53`
+  minutes, `IDLE_AFTER`) and session end where the session was open, charging a summary request
+  that reads the context and restarting the next request at the post-compaction context and write.
+  Whether a session was open (and the machine awake) is known where its context reached the
+  smallest real idle compaction: open if one fired, closed if not. Below that it is drawn, with a
+  fixed seed per session, at the open rates of the known gaps followed by another request and of
+  the known session ends, which differ widely (sessions are usually closed when finished). Without
+  any real idle compaction every session is assumed open. `replay` also sweeps the idle threshold
+  over `100K–200K` and off (`IDLE_GRID`) against the triggers, and its bootstrap reports the best
+  pair.
 - **Credit-table check (by hand).** Claude Code caches a GrowthBook flag, `tengu_amber_tally`,
   in `~/.claude.json`: `fiveHourCredits` per rate-limit tier and `creditsPerMillionTokens` per
   model. Before resuming a session with a cold cache, it warns with
@@ -194,7 +212,9 @@ yours is elsewhere. The data directory is outside the repository: it holds your 
   whether the status line rounds or floors). The window filters (`10` minutes, `8%` jump, `25K`
   tokens per point, `5%` unattributed, `dp ≥ 15`) are judgement calls, and the fits have not been
   re-run with them varied. Fable's weights rest on few windows and `16` compactions, so they are
-  the loosest.
+  the loosest. The idle-compaction open rates rest on a few dozen known gaps, and the idle delay
+  is taken as fixed; a session that is closed and later resumed looks like one left open below the
+  smallest real idle compaction, which the drawn rates only cover on average.
 
 ## Results (2026-12-01)
 

@@ -5,6 +5,10 @@ store instead of starting over: requests are keyed by message id, and records wh
 have since been deleted are kept. Both first-chunk (`t`) and last-chunk (`t_end`) timestamps are
 preserved across streaming updates. The status line's rate-limit log, which it cuts down past
 150 000 lines, is merged the same way.
+
+A compaction is marked `idle` when the transcript's next line is Claude Code's "Compacted while idle"
+notice. Compactions collected before this flag existed have no `idle` key; `replay` classifies those
+by the time since the session's previous request.
 """
 
 import datetime as dt
@@ -15,6 +19,7 @@ from zoneinfo import ZoneInfo
 
 from .store import Store
 
+IDLE_NOTICE = "Compacted while idle"
 HIT = re.compile(r"You've hit your (session|5-hour|weekly) limit · resets (.+?) \(([^)]+)\)")
 RESET = re.compile(r"(?:([A-Z][a-z]{2}) (\d{1,2}), )?(\d{1,2})(?::(\d\d))?([ap]m)")
 
@@ -71,9 +76,11 @@ def scan(path: Path, root: Path, store: Store) -> None:
     session = parts[1].removesuffix(".jsonl")
     agent = parts[-1].removesuffix(".jsonl") if "subagents" in parts else None
     R, C, H = store["requests"], store["compactions"], store["hits"]
+    last = None  # uuid of the file's latest compaction, which an idle notice follows
     with open(path, errors="ignore") as f:
         for line in f:
-            if not any(k in line for k in ('"usage"', "compact_boundary", "cost-state", "Login successful")):
+            keys = ('"usage"', "compact_boundary", "cost-state", "Login successful", IDLE_NOTICE)
+            if not any(k in line for k in keys):
                 continue
             try:
                 d = json.loads(line)
@@ -92,7 +99,8 @@ def scan(path: Path, root: Path, store: Store) -> None:
                 continue
             if d.get("subtype") == "compact_boundary":
                 md = d.get("compactMetadata") or {}
-                C[d["uuid"]] = dict(
+                last = d["uuid"]
+                C[last] = dict(
                     t=ts(d["timestamp"]),
                     session=session,
                     agent=agent,
@@ -100,7 +108,14 @@ def scan(path: Path, root: Path, store: Store) -> None:
                     pre=md.get("preTokens"),
                     post=md.get("postTokens"),
                     version=d.get("version"),
+                    idle=False,
                 )
+                continue
+            if d.get("type") == "system" and d.get("subtype") == "informational":
+                c = d.get("content")
+                if last and isinstance(c, str) and c.startswith(IDLE_NOTICE) and "timestamp" in d:
+                    if abs(ts(d["timestamp"]) - C[last]["t"]) < 60:
+                        C[last]["idle"] = True
                 continue
             m = d.get("message")
             if d.get("type") != "assistant" or not isinstance(m, dict) or not m.get("usage"):
