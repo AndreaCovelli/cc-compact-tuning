@@ -313,7 +313,7 @@ cannot be told apart. `250K` and above cost `1.6%` or more; never compacting, `1
 - **Sonnet & Haiku:** `<10` measured auto compactions, so both replay the Opus sessions, Sonnet
   at `fit-log`'s `×1.39` its API ratio (`0.70` Opus per token; one compaction `92K` units) and
   Haiku at its API ratios (`Sonnet` optimum `150K–220K`, `Haiku` `90K` due to its `5×` rate above
-  `100K`).
+  `100K`, which the subscription limit also charges, if less steeply: see "Haiku above 100K").
 
 ### Idle compaction
 
@@ -330,6 +330,37 @@ cannot be told apart. `250K` and above cost `1.6%` or more; never compacting, `1
   (`180K` is `+0.1%`) and cuts the cost of never compacting from `+17%` to `+14%`, since sessions
   that idle are compacted anyway. Without it, the replay charged a cold rewrite after each real
   idle compaction, which had not happened.
+
+### Haiku above 100K
+
+A one-off controlled test (2026-12-02, not a tool output) of whether the subscription limit has the
+API's `5×` step for Haiku 5.5 prompts over `100K` tokens. The log fits cannot tell: Haiku is
+`0.011%` of the percentage rise over the `86` log windows, only `1` of `131` Haiku requests is
+over `100K`, and scaling its contribution from `×0` to `×5` leaves `rms` at `1.77pp`.
+
+- **Design.** Two parent sessions (`claude-haiku-5-5`, medium effort) read synthetic filler files
+  up to `81K` (A) and `120K` (B) prompt tokens. Each of `68` headless runs forked a parent
+  (`claude -p --resume <id> --fork-session`) and wrote one `~2500`-word essay without tools, so the
+  prompt stayed constant and every request was a cache hit (read `80.7K` / `118.9K`, `~0.9K`
+  written, `~5.7K` output including thinking). Compaction was off for those processes. A and B ran
+  in alternating batches of `10`, four at a time, and the percentages came from the
+  `rate_limit_event` each run prints (`1%` resolution). It stopped at the planned budget of `12`
+  points of the 5-hour limit (`36%` to `46%`).
+- **Result.** `30` A and `38` B requests. At Haiku's under-`100K` API prices an A and a B request
+  cost the same (`1 349` vs `1 409` Opus-weighted units, ratio `1.04`), but the meter did not
+  treat them alike: the first `10` A requests moved it `0` points, all `30` A about `2` and all
+  `38` B about `7`, so `~0.07` vs `~0.18` points per request. Fitting a multiplier on B (offset
+  and scale free, quantised readings) gives loss `2.4` at `1×` (no step), `0.11` at `2–3×` and
+  `0.5` at `5×` (the API step); losses within `0.5` of the best span `~1.5–5×`, whether the
+  status line rounds or floors and however the readings are aligned in time.
+- **Reading.** Above `100K` the subscription charges Haiku more per request. `5×` is inside the
+  range but the best fit is `2–3×`. On this mix Haiku also counted about `3–7×` its API price ratio
+  against Opus (the range follows the multiplier), so it is dearer than API ratios imply.
+- **Limits.** One run, `68` requests, two prompt sizes: a sharp step at `100K` and a gradual rise
+  with prompt length look alike (prompts of `95K` and `105K` would separate them). The mix is
+  output-heavy, so categories are not separated. `replay`'s Haiku figures still use the API's `5×`.
+  The test sessions (project `/tmp/haiku-step-test`, 22:15–22:33 CET) sit in the 5-hour window that
+  resets at 01:10 CET, where `fit-log` would price them at API ratios.
 
 ## Related work
 
