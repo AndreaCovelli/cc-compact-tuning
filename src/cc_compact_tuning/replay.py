@@ -59,13 +59,13 @@ IDLE_OFF = np.inf
 IDLE_DEFAULT = 200e3  # Claude Code's default idle threshold
 IDLE_GRID = (*(100e3 + 10e3 * i for i in range(11)), IDLE_OFF)  # 100K is Claude Code's lowest
 
-FITTED_W = [1, 2.10, 2, 0.0370, 8.01]  # input, 5m write, 1h write, read, output (per Opus token, fit-log)
+FITTED_W = [1, 2.03, 2, 0.0372, 7.82]  # input, 5m write, 1h write, read, output (per Opus token, fit-log)
 FITTED_MODEL_W: dict[str, list[float]] = {
-    MODELS["fable"]: [1, 2.10, 2, 0.0232, 5.78],
+    MODELS["fable"]: [1, 2.03, 2, 0.0227, 5.72],
 }  # per-model fitted weights in that model's own tokens (fit-log)
 FITTED_FACTOR: dict[str, float] = {
-    MODELS["sonnet"]: 1.39,
-}  # fit-log: one factor on the model's API price ratios to Opus (Sonnet x1.39 = 0.70 Opus per token)
+    MODELS["sonnet"]: 1.38,
+}  # fit-log: one factor on the model's API price ratios to Opus (Sonnet x1.38 = 0.69 Opus per token)
 
 
 def ctx(r):
