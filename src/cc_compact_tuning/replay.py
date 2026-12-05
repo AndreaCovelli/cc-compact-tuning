@@ -45,7 +45,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .pricing import API_W, LONG_PROMPT, MODELS, PRICES, price_ratio
+from .pricing import API_W, LONG_PROMPT, MODELS, PRICES, ctx, price_ratio
 from .store import Store
 
 SWITCH = dt.datetime(2026, 10, 27, 6, 41, 1, tzinfo=dt.UTC).timestamp()
@@ -66,10 +66,6 @@ FITTED_MODEL_W: dict[str, list[float]] = {
 FITTED_FACTOR: dict[str, float] = {
     MODELS["sonnet"]: 1.38,
 }  # fit-log: one factor on the model's API price ratios to Opus (Sonnet x1.38 = 0.69 Opus per token)
-
-
-def ctx(r):
-    return r["inp"] + r["cw5"] + r["cw1"] + r["cr"]
 
 
 def sessions(S, model=OPUS, since=SWITCH):
@@ -370,9 +366,9 @@ def _boot_weights(data_dir: Path, model: str, use_model_w: bool) -> tuple[list[l
     npz = data_dir / "bootstrap_log.npz"
     if npz.exists():
         d = np.load(npz)
-        if use_model_w and model == MODELS["fable"] and "fable_w" in d and len(d["fable_w"]) > 0:
+        if use_model_w and model == MODELS["fable"] and len(d["fable_w"]) > 0:
             return [[1.0, cw5, 2.0, rd, ot] for cw5, rd, ot in d["fable_w"]], False
-        if "opus_w" in d and len(d["opus_w"]) > 0:
+        if len(d["opus_w"]) > 0:
             return [[1.0, cw5, 2.0, rd, ot] for cw5, rd, ot in d["opus_w"]], True
     path = data_dir / "bootstrap.npy"
     if path.exists():

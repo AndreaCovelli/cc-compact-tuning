@@ -27,7 +27,7 @@ from scipy.optimize import least_squares
 from . import replay
 from .pricing import API_W, MODELS, price_ratio, row
 from .store import Store
-from .windows import FABLE_SHARE, build
+from .windows import FABLE_SHARE, build, fable_share
 
 TIE = np.array([0.5, 0.625, 1, 0, 0])  # inp, cw5, cw1 move together
 SONNET_API = price_ratio(MODELS["sonnet"])[0]  # 0.5: a Sonnet token in Opus tokens at API prices
@@ -49,28 +49,25 @@ def resample_clusters(rng: np.random.Generator, keys: Sequence[Hashable]) -> np.
     return np.array([i for p in picks for i in members[p]], dtype=int)
 
 
-def summary_tokens(c: dict, model: str, meas: dict[str, dict], opus_m: dict) -> np.ndarray:
+def summary_tokens(c: dict, model: str, meas: dict[str, dict]) -> np.ndarray:
     """Tokens [inp, cw5, cw1, cr, out] of compaction `c`'s summary request in `model`'s own tokens,
     from that model's measurements, or Opus's when it has too few."""
-    M = meas.get(model, opus_m)
+    M = meas.get(model) or meas[MODELS["opus"]]
     return np.array([M["inp"], 0.0, M["cw"], M["rf"] * (c.get("pre") or 168_000), M["out"]])
 
 
 def with_summaries(ws: list[dict], store: Store) -> tuple[list[dict], bool]:
     """Add measured compaction summary requests to each window's token matrix."""
     meas = replay.measure_all(store)
-    opus_m = meas.get(MODELS["opus"])
-    if opus_m is None:
-        return [dict(w, X=w["X"].copy()) for w in ws], False
+    if MODELS["opus"] not in meas:
+        return ws, False
     out = []
     for w in ws:
         X = w["X"].copy()
         for c in w["compaction_events"]:
-            vec = summary_tokens(c, c["model"], meas, opus_m)
+            vec = summary_tokens(c, c["model"], meas)
             X[row(c)] += vec * price_ratio(c["model"], vec[:4].sum())
-        tot = float(X.sum(0) @ API_W)
-        fable = float(X[2] @ API_W / tot) if tot > 0 else w.get("fable", 0.0)
-        out.append(dict(w, X=X, fable=fable))
+        out.append(dict(w, X=X, fable=fable_share(X)))
     return out, True
 
 
@@ -101,7 +98,7 @@ def resid(p, ws, free_sonnet, free_fable, fixed_out_ratio=None):
 
 
 def has_fable(ws) -> bool:
-    return any(w.get("fable", 0) >= FABLE_SHARE for w in ws)
+    return any(w["fable"] >= FABLE_SHARE for w in ws)
 
 
 def fit(ws, free_sonnet=True, fixed_out_ratio=None, free_fable=None):
@@ -138,16 +135,14 @@ def leverage(fit_res: dict) -> np.ndarray:
     return np.diag(J @ np.linalg.pinv(J.T @ J) @ J.T)
 
 
-def loo(
-    ws: list[dict], free_sonnet: bool = True, free_fable: bool | None = None
-) -> tuple[float, list[float]]:
+def loo(ws: list[dict], free_fable: bool | None = None) -> tuple[float, list[float]]:
     """Leave-one-out RMS (on log budget share) and per-window predicted budget shares."""
     if free_fable is None:
         free_fable = has_fable(ws)
     log_err, preds = [], []
     for i, w in enumerate(ws):
         sub = ws[:i] + ws[i + 1 :]
-        fi = fit(sub, free_sonnet=free_sonnet, free_fable=free_fable)
+        fi = fit(sub, free_fable=free_fable)
         vi = np.array([fi["write"], fi["read"], fi["out"]])
         pred = float(design(w, fi["sonnet"], fi["fable"]) @ vi)
         log_err.append(np.log(pred))
@@ -157,7 +152,7 @@ def loo(
 
 def date_step_check(ws: list[dict]) -> dict | None:
     """Compare Fable factor against a budget step starting at the first Fable-heavy window."""
-    fable_hits = [w["hit"] for w in ws if w.get("fable", 0) >= FABLE_SHARE]
+    fable_hits = [w["hit"] for w in ws if w["fable"] >= FABLE_SHARE]
     if not fable_hits:
         return None
     t_step = min(fable_hits)

@@ -36,23 +36,21 @@ def speed(r: dict[str, Any]) -> float:
     return 2.0 if r.get("speed") == "fast" else 1.0
 
 
+def ctx(r: dict[str, Any]) -> float:
+    """Prompt tokens of a request: its context."""
+    return r["inp"] + r["cw5"] + r["cw1"] + r["cr"]
+
+
 def model_factor(r: dict[str, Any]) -> list[float]:
     """Per-category price of this request's model relative to Opus, fast mode included."""
-    return [speed(r) * x for x in price_ratio(r["model"] or "", r["inp"] + r["cw5"] + r["cw1"] + r["cr"])]
-
-
-def is_sonnet(r: dict[str, Any]) -> bool:
-    return (r["model"] or "").startswith("claude-sonnet")
-
-
-def is_fable(r: dict[str, Any]) -> bool:
-    return (r["model"] or "").startswith("claude-fable")
+    return [speed(r) * x for x in price_ratio(r["model"] or "", ctx(r))]
 
 
 def row(r: dict[str, Any]) -> int:
     """Token row a request counts in: 0 Opus and Haiku, 1 Sonnet, 2 Fable. Sonnet and Fable get
     their own rows because the fits measure how they count against the limit."""
-    return 1 if is_sonnet(r) else 2 if is_fable(r) else 0
+    m = r["model"] or ""
+    return 1 if m.startswith("claude-sonnet") else 2 if m.startswith("claude-fable") else 0
 
 
 def local(t: float) -> str:

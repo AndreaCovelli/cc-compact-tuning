@@ -91,7 +91,7 @@ def test_fit_recovers_weights_from_two_concurrent_accounts_with_cw5_and_free_fab
     rows.append((450_000.0, "s00-0-lo", "opus", 12.0, 468_000, "acct-other"))
     empty_store["rate_limits"] = {_line(*row): 1 for row in rows}
     parsed = fit_log.read_log(fit_log.Path("/nonexistent"), empty_store)
-    W, unattr = fit_log.log_windows(parsed, empty_store, add_summaries=False)
+    W, unattr, _ = fit_log.log_windows(parsed, empty_store, add_summaries=False)
     assert len(W) == 24 and unattr == 0.0
 
     f = fit_log.fit(W, free_cw5=True, fable_mode="free")
@@ -115,7 +115,7 @@ def test_single_account_log_window_preserves_headless_requests(empty_store):
         (101.0, "logged00", "opus", 0.0, 18_100, 0.0, "acct-a"),
         (201.0, "logged00", "opus", round(p2, 2), 18_100, 1.0, "acct-a"),
     ]
-    W, _ = fit_log.log_windows(rows, empty_store, add_summaries=False, min_dp=1.0)
+    W, _, _ = fit_log.log_windows(rows, empty_store, add_summaries=False, min_dp=1.0)
     assert len(W) == 1
     assert W[0]["X"][0, 2] == 2e5  # both logged and headless requests counted
 
@@ -138,9 +138,8 @@ def test_log_windows_skips_unexplained_jump(empty_store):
         (101.0, "sessaaaa", "opus", 0.0, 18_100, 0.0, "acct-a"),
         (201.0, "sessaaaa", "opus", 20.0, 18_100, 2.0, "acct-a"),
     ]
-    stats: dict[str, int] = {}
-    W, _ = fit_log.log_windows(rows, empty_store, add_summaries=False, stats=stats)
-    assert W == [] and stats["jumps"] == 1
+    W, _, jumps = fit_log.log_windows(rows, empty_store, add_summaries=False)
+    assert W == [] and jumps == 1
 
 
 def test_synthetic_generates_clean_two_account_store(empty_store):
@@ -161,7 +160,7 @@ def test_synthetic_generates_clean_two_account_store(empty_store):
             t=t0 + 1000.0, kind="5h", reset=t0 + 18_000.0, text="", session=f"orig-{k}"
         )
     rows, S_syn = fit_log.synthetic(empty_store)
-    W, _ = fit_log.log_windows(rows, S_syn, add_summaries=False, min_dp=10.0)
+    W, _, _ = fit_log.log_windows(rows, S_syn, add_summaries=False, min_dp=10.0)
     assert len(W) == 4 and len({w["acct"] for w in W}) == 2
     assert fit_log.fit(W, free_cw5=True, fable_mode="flat")["rms"] < 1.0
 

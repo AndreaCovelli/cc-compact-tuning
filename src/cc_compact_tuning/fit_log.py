@@ -28,6 +28,7 @@ import numpy as np
 from scipy.optimize import least_squares
 
 from . import replay, store
+from .collect import merge_rate_log
 from .fit import LOG_F_BOUNDS, TIE, resample_clusters, summary_tokens
 from .pricing import CATS, MODELS, local, model_factor, price_ratio, row, speed
 from .store import Store
@@ -36,7 +37,7 @@ from .windows import (
     UNATTR_SHARE_LIMIT,
     Row,
     api_total,
-    attribute_event,
+    attributed,
     build,
     compaction_model,
     has_unexplained_jump,
@@ -52,27 +53,19 @@ SYNTHETIC_W = dict(budget=9.5e6, cw5=1.9, read=0.036, out=7.0, sonnet=1.6, fable
 
 
 def read_log(path: Path, S: Store, max_t: float | None = None) -> list[Row]:
-    """Lines of the log merged with those collect.py saved, sorted and capped at `max_t`."""
-    rows = parse_rate_log(_log_lines(path, S))
-    max_t = _max_t(S, max_t)
-    if max_t is not None:
-        rows = [r for r in rows if r[0] <= max_t]
-    return rows
-
-
-def _log_lines(path: Path, S: Store) -> set[str]:
-    lines = set(S["rate_limits"])
-    if path.exists():
-        with open(path) as f:
-            next(f, None)
-            lines |= {line.rstrip("\n") for line in f}
-    return lines
-
-
-def _max_t(S: Store, max_t: float | None) -> float | None:
+    """Lines of the log merged into those collect.py saved in `S`, sorted and capped at `max_t`
+    (default: a minute after the last collected request)."""
+    merge_rate_log(path, S)
     if max_t is None and S["requests"]:
-        return max(r["t"] for r in S["requests"].values()) + 60.0
-    return max_t
+        max_t = max(r["t"] for r in S["requests"].values()) + 60.0
+    return [r for r in parse_rate_log(S["rate_limits"]) if max_t is None or r[0] <= max_t]
+
+
+def own_tokens(r: dict) -> np.ndarray:
+    """Tokens of request `r` per category as fit-log weighs them: Opus and Haiku converted to Opus
+    at API prices, Sonnet and Fable in their own tokens (fast mode included)."""
+    f = model_factor(r) if row(r) == 0 else [speed(r)] * len(CATS)
+    return np.array([r[c] for c in CATS]) * f
 
 
 def weekly_windows(rows: list[Row], min_dp: float = 15.0) -> list[tuple[str, float, float]]:
@@ -124,9 +117,9 @@ def log_windows(
     S: Store,
     add_summaries: bool = True,
     min_dp: float = 15.0,
-    stats: dict[str, int] | None = None,
-) -> tuple[list[dict], float]:
-    """Build whole-window (reset5, acct7) observations with raw per-model token matrices."""
+) -> tuple[list[dict], float, int]:
+    """Build whole-window (reset5, acct7) observations with raw per-model token matrices; also
+    return the unattributed token share in overlaps and the windows skipped for a jump."""
     timeline = session_timeline(rows)
     by_win: dict[tuple[int, str], list[tuple[float, float, str]]] = collections.defaultdict(list)
     for t, sess8, _, pct5, r5, _, a7 in rows:
@@ -137,7 +130,6 @@ def log_windows(
     model_of = compaction_model(R)
 
     meas = replay.measure_all(S) if add_summaries else {}
-    opus_m = meas.get(MODELS["opus"])
     comps = sorted(S["compactions"].values(), key=lambda c: c["t"])
     CT = np.array([c["t"] for c in comps])
 
@@ -174,13 +166,7 @@ def log_windows(
         w_comps = comps[c_start : np.searchsorted(CT, t_end, side="right")]
 
         if other_active:
-            mine_reqs, unattr_reqs = [], []
-            for r in w_reqs:
-                attr = attribute_event(r["t"], r["session"], timeline)
-                if attr == (r5, a7):
-                    mine_reqs.append(r)
-                elif attr is None:
-                    unattr_reqs.append(r)
+            mine_reqs, unattr_reqs = attributed(w_reqs, timeline, r5, a7, 0)
             mine_api, unattr_api = api_total(mine_reqs), api_total(unattr_reqs)
             tot_mine_api += mine_api
             tot_unattr_api += unattr_api
@@ -188,21 +174,16 @@ def log_windows(
             if denom > 0 and unattr_api / denom > UNATTR_SHARE_LIMIT:
                 continue
             w_reqs = mine_reqs
-            w_comps = [c for c in w_comps if attribute_event(c["t"], c["session"], timeline) == (r5, a7)]
+            w_comps, _ = attributed(w_comps, timeline, r5, a7, 0)
 
         X = np.zeros((3, 5))
         for r in w_reqs:
-            ri = row(r)
-            if ri == 0:
-                f = model_factor(r)
-                X[0] += [r[c] * f[k] for k, c in enumerate(CATS)]
-            else:
-                X[ri] += [r[c] * speed(r) for c in CATS]
+            X[row(r)] += own_tokens(r)
 
-        if opus_m is not None:
+        if MODELS["opus"] in meas:
             for c in w_comps:
                 m = model_of(c)
-                vec = summary_tokens(c, m, meas, opus_m)
+                vec = summary_tokens(c, m, meas)
                 ri = row({"model": m})
                 X[ri] += vec * price_ratio(m, vec[:4].sum()) if ri == 0 else vec
 
@@ -212,9 +193,7 @@ def log_windows(
 
     tot_api = tot_mine_api + tot_unattr_api
     unattr_share = tot_unattr_api / tot_api if tot_api > 0 else 0.0
-    if stats is not None:
-        stats["jumps"] = n_jumps
-    return win_list, unattr_share
+    return win_list, unattr_share, n_jumps
 
 
 def fit(W: list[dict], free_cw5: bool = True, fable_mode: str = "free") -> dict:
@@ -390,12 +369,8 @@ def synthetic(S: Store) -> tuple[list[Row], Store]:
         dt_step = min(30.0, 15_000.0 / max(len(w_reqs), 1))
         pct = 0.0
         for j, r in enumerate(w_reqs):
-            ri = row(r)
-            if ri == 0:
-                x, v = np.array(model_factor(r)) * [r[c] for c in CATS], v_opus
-            else:  # Sonnet and Fable in their own tokens
-                x, v = speed(r) * np.array([r[c] for c in CATS]), s_fac * 0.5 * v_opus if ri == 1 else v_fab
-            delta = 100.0 * float(x @ v)
+            v = (v_opus, s_fac * 0.5 * v_opus, v_fab)[row(r)]
+            delta = 100.0 * float(own_tokens(r) @ v)
             if pct + delta >= 95.0:
                 break
             pct += delta
@@ -426,21 +401,23 @@ def report(S: Store, data_dir: Path, log: Path, synthetic_log: bool = False) -> 
     """Fit whole windows from the rate-limit log, bootstrap by 7d account, and save `bootstrap_log.npz`."""
     if synthetic_log:
         rows, S_syn = synthetic(S)
+        w = SYNTHETIC_W
+        fw, fr, fo = w["fable"]
         print(
             f"synthetic log (2 concurrent accounts): {len(rows)} lines; "
-            f"true cw5=1.90, read=0.036, out=7.0, son=x1.6, "
-            f"fable=(w=3.5x, r=3.0x, o=3.5x, own read=0.0309, own out=7.0), bud=9.5M"
+            f"true cw5={w['cw5']:.2f}, read={w['read']}, out={w['out']}, son=x{w['sonnet']}, "
+            f"fable=(w={fw / 2:.1f}x, r={fr / w['read']:.1f}x, o={fo / w['out']:.1f}x, "
+            f"own read={2 * fr / fw:.4f}, own out={2 * fo / fw:.1f}), bud={w['budget'] / 1e6}M"
         )
-        W, unattr = log_windows(rows, S_syn, add_summaries=False, min_dp=15.0)
+        W, unattr, _ = log_windows(rows, S_syn, add_summaries=False)
     else:
         all_rows = read_log(log, S, max_t=np.inf)
         rows = read_log(log, S)
         skipped = len(all_rows) - len(rows)
         skip_note = f" ({skipped} lines after last collected request skipped)" if skipped else ""
         print(f"{log}: {len(rows)} lines from {local(rows[0][0]) if rows else '-'}{skip_note}")
-        st_info: dict[str, int] = {}
-        W, unattr = log_windows(rows, S, add_summaries=True, min_dp=15.0, stats=st_info)
-        jump_note = f", {st_info['jumps']} skipped (unexplained jump)" if st_info.get("jumps") else ""
+        W, unattr, jumps = log_windows(rows, S)
+        jump_note = f", {jumps} skipped (unexplained jump)" if jumps else ""
         print(
             f"{len(W)} whole windows (dp>=15%){jump_note}, "
             f"unattributed token share in overlaps: {100 * unattr:.2f}%"
@@ -459,34 +436,19 @@ def report(S: Store, data_dir: Path, log: Path, synthetic_log: bool = False) -> 
 
     rng = np.random.default_rng(0)
     accts = [w["acct"] for w in W]
-    B_opus, B_fab = [], []
-    vals = {
-        k: []
-        for k in ("cw5", "read", "out", "sonnet", "fable_w", "fable_r", "fable_o", "fable_read", "fable_out")
-    }
+    B = []
     for _ in range(500):
-        Wb = [W[i] for i in resample_clusters(rng, accts)]
-        g = fit(Wb, free_cw5=True, fable_mode="free")
-        B_opus.append((g["cw5"], g["read"], g["out"]))
-        vals["cw5"].append(g["cw5"])
-        vals["read"].append(g["read"])
-        vals["out"].append(g["out"])
-        vals["sonnet"].append(g["sonnet"])
+        g = fit([W[i] for i in resample_clusters(rng, accts)], free_cw5=True, fable_mode="free")
         free = g["fable_mode"] == "free"  # fewer than 3 Fable windows in the resample: not a free fit
-        nan = float("nan")
-        vals["fable_w"].append(g["fable_ratios"][0] if free else nan)
-        vals["fable_r"].append(g["fable_ratios"][1] if free else nan)
-        vals["fable_o"].append(g["fable_ratios"][2] if free else nan)
-        vals["fable_read"].append(g["fable_read"] if free else nan)
-        vals["fable_out"].append(g["fable_out"] if free else nan)
-        if free:
-            B_fab.append((g["cw5"], g["fable_read"], g["fable_out"]))
+        fable = (*g["fable_ratios"], g["fable_read"], g["fable_out"]) if free else (np.nan,) * 5
+        B.append((g["cw5"], g["read"], g["out"], g["sonnet"], *fable))
+    B = np.array(B, float)
 
     print(
         "\nbootstrap 10/50/90% by 7d account "
         f"({len(set(accts))} accounts; free Fable + free cw5, resamples missing a model excluded):"
     )
-    for label_k, fmt in (
+    cols = (
         ("cw5", ".2f"),
         ("read", ".4f"),
         ("out", ".2f"),
@@ -496,9 +458,9 @@ def report(S: Store, data_dir: Path, log: Path, synthetic_log: bool = False) -> 
         ("fable_o", ".2f"),
         ("fable_read", ".4f"),
         ("fable_out", ".2f"),
-    ):
-        arr = np.asarray(vals[label_k], float)
-        valid = arr[~np.isnan(arr)]
+    )
+    for (label_k, fmt), col in zip(cols, B.T, strict=True):
+        valid = col[~np.isnan(col)]
         if len(valid) == 0:
             continue
         q = np.percentile(valid, [10, 50, 90])
@@ -519,6 +481,6 @@ def report(S: Store, data_dir: Path, log: Path, synthetic_log: bool = False) -> 
     data_dir.mkdir(parents=True, exist_ok=True)
     np.savez(
         data_dir / "bootstrap_log.npz",
-        opus_w=np.array(B_opus, float),
-        fable_w=np.array(B_fab, float) if B_fab else np.empty((0, 3), float),
+        opus_w=B[:, :3],
+        fable_w=B[~np.isnan(B[:, 7])][:, [0, 7, 8]],  # cw5 and Fable's own read and output
     )

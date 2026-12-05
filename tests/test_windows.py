@@ -1,13 +1,13 @@
 import pytest
 from conftest import request
 
-from cc_compact_tuning import windows
+from cc_compact_tuning import store, windows
 
 H = 3600
 
 
 def store_with(requests, logins=(), hit=4.5 * H, reset=5 * H):
-    return dict(
+    return store.empty() | dict(
         requests={str(i): r for i, r in enumerate(requests)},
         logins={str(i): dict(t=t, session="s") for i, t in enumerate(logins)},
         hits={"h": dict(t=hit, kind="5h", reset=reset, text="", session="s")},
@@ -43,7 +43,7 @@ def test_sonnet_and_fable_go_in_their_own_rows():
 
 def several(n, fable_out):
     """n windows 5 hours apart, each with 100 output tokens of Opus and `fable_out` of Fable."""
-    st = dict(requests={}, logins={}, hits={}, compactions={})
+    st = store.empty()
     for k in range(n):
         o = k * 5 * H
         st["requests"] |= {

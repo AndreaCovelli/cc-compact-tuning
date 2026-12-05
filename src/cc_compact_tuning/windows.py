@@ -75,6 +75,25 @@ def attribute_event(
     return chosen[1], chosen[2]
 
 
+def attributed(
+    evs: Iterable[dict[str, Any]],
+    timeline: dict[str, list[tuple[float, int, str]]],
+    reset: float,
+    acct: str,
+    tol: float,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split events into those attributed to `acct` with a 5h reset within `tol` seconds of
+    `reset`, and those that cannot be attributed at all."""
+    mine, unattr = [], []
+    for e in evs:
+        attr = attribute_event(e["t"], e["session"], timeline)
+        if attr is None:
+            unattr.append(e)
+        elif attr[1] == acct and abs(attr[0] - reset) <= tol:
+            mine.append(e)
+    return mine, unattr
+
+
 def has_unexplained_jump(
     mono: list[tuple[float, float]],
     R: list[dict[str, Any]],
@@ -110,6 +129,12 @@ def api_total(reqs: list[dict[str, Any]]) -> float:
     return float(tokens(reqs).sum(0) @ API_W)
 
 
+def fable_share(X: np.ndarray) -> float:
+    """Fable's share of a token matrix at API prices."""
+    tot = float(X.sum(0) @ API_W)
+    return float(X[2] @ API_W / tot) if tot > 0 else 0.0
+
+
 def rising[E: tuple](evs: Iterable[E]) -> list[E]:
     """The time-sorted entries whose percentage (second field) rises, strictly below 100%."""
     out: list[E] = []
@@ -140,7 +165,7 @@ def build(store: Store) -> list[dict[str, Any]]:
     R = sorted(store["requests"].values(), key=lambda r: r["t"])
     T = np.array([r["t"] for r in R])
     logins = sorted(lg["t"] for lg in store["logins"].values())
-    log_rows = parse_rate_log(store.get("rate_limits") or ())
+    log_rows = parse_rate_log(store["rate_limits"])
     timeline = session_timeline(log_rows)
     model_of = compaction_model(R)
 
@@ -161,7 +186,7 @@ def build(store: Store) -> list[dict[str, Any]]:
         comps_w = [c for c in all_comps if eff <= c["t"] <= h["t"]]
 
         flags = []
-        attributed = False
+        is_attr = False
         unattr_share = 0.0
 
         win_log = [row_l for row_l in log_rows if eff - 60 <= row_l[0] <= h["t"] + 60]
@@ -184,24 +209,12 @@ def build(store: Store) -> list[dict[str, Any]]:
             )
             hit_acct = hit_accts.most_common(1)[0][0] if hit_accts else None
             if hit_acct is not None:
-                mine, unattr = [], []
-                for r in w:
-                    attr = attribute_event(r["t"], r["session"], timeline)
-                    if attr is not None and attr[1] == hit_acct and abs(attr[0] - reset) <= 60:
-                        mine.append(r)
-                    elif attr is None:
-                        unattr.append(r)
-                mine_comps = []
-                for c in comps_w:
-                    attr = attribute_event(c["t"], c["session"], timeline)
-                    if attr is not None and attr[1] == hit_acct and abs(attr[0] - reset) <= 60:
-                        mine_comps.append(c)
-                mine_api, unattr_api = api_total(mine), api_total(unattr)
+                w, unattr = attributed(w, timeline, reset, hit_acct, 60)
+                comps_w, _ = attributed(comps_w, timeline, reset, hit_acct, 60)
+                mine_api, unattr_api = api_total(w), api_total(unattr)
                 tot_api = mine_api + unattr_api
                 unattr_share = unattr_api / tot_api if tot_api > 0 else 0.0
-                attributed = True
-                w = mine
-                comps_w = mine_comps
+                is_attr = True
                 if not w:
                     continue
                 if unattr_share > UNATTR_SHARE_LIMIT:
@@ -209,7 +222,7 @@ def build(store: Store) -> list[dict[str, Any]]:
             else:
                 flags.append("multiple accounts active in rate-limit log")
 
-        if attributed:
+        if is_attr:
             own_log = sorted(
                 (r_l[0], r_l[3]) for r_l in win_log if r_l[6] == hit_acct and abs(r_l[4] - reset) <= 60
             )
@@ -227,20 +240,7 @@ def build(store: Store) -> list[dict[str, Any]]:
         if login and start - SLACK <= login and w[0]["t"] - login > SLACK:
             flags.append("idle after /login")
 
-        inside = [c for c in comps_w if c.get("trigger") == "auto"]
-        compaction_events = [
-            dict(
-                t=c["t"],
-                session=c["session"],
-                agent=c.get("agent"),
-                pre=c.get("pre"),
-                trigger=c.get("trigger"),
-                model=model_of(c),
-            )
-            for c in comps_w
-        ]
         X = tokens(w)
-        tot = float(X.sum(0) @ API_W)
         out.append(
             dict(
                 hit=h["t"],
@@ -249,10 +249,10 @@ def build(store: Store) -> list[dict[str, Any]]:
                 eff=eff,
                 n=len(w),
                 X=X,
-                fable=float(X[2] @ API_W / tot) if tot > 0 else 0.0,
-                compactions=len(inside),
-                compaction_events=compaction_events,
-                attributed=attributed,
+                fable=fable_share(X),
+                compactions=sum(c["trigger"] == "auto" for c in comps_w),
+                compaction_events=[dict(c, model=model_of(c)) for c in comps_w],
+                attributed=is_attr,
                 single_acct_logged=single_acct_logged,
                 unattributed_share=unattr_share,
                 flags=flags,
