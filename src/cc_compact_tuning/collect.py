@@ -20,6 +20,8 @@ from zoneinfo import ZoneInfo
 from .store import Store
 
 IDLE_NOTICE = "Compacted while idle"
+# Substrings of the transcript lines scan parses; other lines are skipped unparsed.
+MARKERS = ('"usage"', "compact_boundary", "cost-state", "Login successful", IDLE_NOTICE)
 HIT = re.compile(r"You've hit your (session|5-hour|weekly) limit · resets (.+?) \(([^)]+)\)")
 RESET = re.compile(r"(?:([A-Z][a-z]{2}) (\d{1,2}), )?(\d{1,2})(?::(\d\d))?([ap]m)")
 
@@ -79,8 +81,7 @@ def scan(path: Path, root: Path, store: Store) -> None:
     last = None  # uuid of the file's latest compaction, which an idle notice follows
     with open(path, errors="ignore") as f:
         for line in f:
-            keys = ('"usage"', "compact_boundary", "cost-state", "Login successful", IDLE_NOTICE)
-            if not any(k in line for k in keys):
+            if not any(k in line for k in MARKERS):
                 continue
             try:
                 d = json.loads(line)

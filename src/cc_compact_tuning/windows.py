@@ -24,12 +24,15 @@ from .pricing import API_W, CATS, MODELS, local, model_factor, row
 from .store import Store
 
 LENGTH = 5 * 3600  # a 5-hour window
+WEEK = 7 * 86400
 # A rate-limit log line: (t, session8, model, pct5, reset5, pct7, acct7), pct7 NaN when not logged.
 Row = tuple[float, str, str, float, int, float, str]
 SLACK = 600
 FABLE_SHARE = 0.1  # a window with at least this share of Fable (at API prices) identifies it
 MIN_FABLE_WINDOWS = 3
 UNATTR_SHARE_LIMIT = 0.05
+JUMP_MIN_DP = 8.0  # a log jump at least this many points ...
+JUMP_MIN_API_PER_PP = 25e3  # ... with fewer API-weighted tokens per point is external usage
 
 
 def parse_rate_log(lines: Iterable[str]) -> list[Row]:
@@ -98,19 +101,17 @@ def has_unexplained_jump(
     mono: list[tuple[float, float]],
     R: list[dict[str, Any]],
     T: np.ndarray,
-    min_dp: float = 8.0,
-    min_api_per_pp: float = 25e3,
 ) -> tuple[float, float] | None:
-    """Detect a >= `min_dp` percentage jump without matching transcript tokens."""
+    """Detect a >= JUMP_MIN_DP percentage jump without matching transcript tokens."""
     if not len(T):
         return None
     for (t0, p0), (t1, p1) in itertools.pairwise(mono):
         dp = p1 - p0
-        if dp < min_dp:
+        if dp < JUMP_MIN_DP:
             continue
         sub = R[np.searchsorted(T, t0 - 60) : np.searchsorted(T, t1 + 5, side="right")]
         per_pp = api_total(sub) / dp
-        if per_pp < min_api_per_pp:
+        if per_pp < JUMP_MIN_API_PER_PP:
             return dp, per_pp
     return None
 
@@ -187,7 +188,6 @@ def build(store: Store) -> list[dict[str, Any]]:
 
         flags = []
         is_attr = False
-        unattr_share = 0.0
 
         win_log = [row_l for row_l in log_rows if eff - 60 <= row_l[0] <= h["t"] + 60]
         active = {
@@ -245,7 +245,6 @@ def build(store: Store) -> list[dict[str, Any]]:
             dict(
                 hit=h["t"],
                 reset=reset,
-                start=start,
                 eff=eff,
                 n=len(w),
                 X=X,
@@ -254,7 +253,6 @@ def build(store: Store) -> list[dict[str, Any]]:
                 compaction_events=[dict(c, model=model_of(c)) for c in comps_w],
                 attributed=is_attr,
                 single_acct_logged=single_acct_logged,
-                unattributed_share=unattr_share,
                 flags=flags,
                 label=local(h["t"]),
             )

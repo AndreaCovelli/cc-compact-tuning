@@ -27,13 +27,12 @@ from scipy.optimize import least_squares
 from . import replay
 from .pricing import API_W, MODELS, price_ratio, row
 from .store import Store
-from .windows import FABLE_SHARE, build, fable_share
+from .windows import FABLE_SHARE, WEEK, build, fable_share
 
 TIE = np.array([0.5, 0.625, 1, 0, 0])  # inp, cw5, cw1 move together
 SONNET_API = price_ratio(MODELS["sonnet"])[0]  # 0.5: a Sonnet token in Opus tokens at API prices
 LOG_W_BOUNDS = (-30.0, 0.0)
 LOG_F_BOUNDS = (-4.0, 4.0)
-WEEK = 7 * 86400
 
 
 def resample_clusters(rng: np.random.Generator, keys: Sequence[Hashable]) -> np.ndarray:
@@ -71,7 +70,7 @@ def with_summaries(ws: list[dict], store: Store) -> tuple[list[dict], bool]:
     return out, True
 
 
-def design(w, sonnet=1.0, fable=1.0):
+def design(w, sonnet, fable):
     X = w["X"][0] + sonnet * w["X"][1] + fable * w["X"][2]
     return np.array([X @ TIE, X[3], X[4]])  # columns: write group, read, output
 
@@ -123,7 +122,6 @@ def fit(ws, free_sonnet=True, fixed_out_ratio=None, free_fable=None):
         fable=f,
         free_fable=free_fable,
         rms=float(np.sqrt(np.mean(r.fun**2))),
-        cost=float(r.cost),
         jac=r.jac,
         p=len(r.x),
     )
@@ -181,7 +179,6 @@ def date_step_check(ws: list[dict]) -> dict | None:
     cov = np.linalg.pinv(JB.T @ JB)
     corr = float(cov[4, 5] / np.sqrt(cov[4, 4] * cov[5, 5])) if cov[4, 4] > 0 and cov[5, 5] > 0 else 0.0
     return dict(
-        t_step=t_step,
         step_budget=float(np.exp(r_step.x[4])),
         step_rms=float(np.sqrt(np.mean(r_step.fun**2))),
         both_fable=float(np.exp(r_both.x[4])),
@@ -217,10 +214,9 @@ def report(store: Store, data_dir: Path, n_boot: int = 1000) -> None:
     print(f"{len(all_ws)} windows, {len(clean)} clean")
     if not has_sum:
         print("note: too few measured compactions to add summary requests; fitting transcripts only")
-    api = np.array(API_W)
     for name, ws in (("clean", clean), ("all", all_ws)):
-        t = np.array([w["X"].sum(0) @ api for w in ws])
-        t2 = np.array([(w["X"].sum(0) + w["X"][1]) @ api for w in ws])
+        t = np.array([w["X"].sum(0) @ API_W for w in ws])
+        t2 = np.array([(w["X"].sum(0) + w["X"][1]) @ API_W for w in ws])
         print(
             f"API weights, {name}: CV {100 * t.std() / t.mean():.1f}% (Sonnet at API price), "
             f"{100 * t2.std() / t2.mean():.1f}% (Sonnet at Opus price), mean {t.mean() / 1e6:.2f}M"

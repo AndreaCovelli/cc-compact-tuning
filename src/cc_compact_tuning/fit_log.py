@@ -90,13 +90,13 @@ def weekly_windows(rows: list[Row], min_dp: float = 15.0) -> list[tuple[str, flo
     return out
 
 
-def weekly_ratio(ws: list[tuple[str, float, float]], n_boot: int = 500) -> dict:
+def weekly_ratio(ws: list[tuple[str, float, float]]) -> dict:
     """5h points per 7d point, pooled over windows, with a 10/50/90% bootstrap by 7d account."""
     d5 = np.array([w[1] for w in ws], float)
     d7 = np.array([w[2] for w in ws], float)
     rng = np.random.default_rng(0)
     boot = []
-    for _ in range(n_boot):
+    for _ in range(500):
         i = resample_clusters(rng, [w[0] for w in ws])
         if d7[i].sum() > 0:
             boot.append(d5[i].sum() / d7[i].sum())
@@ -148,7 +148,7 @@ def log_windows(
         t_start = (r5 - LENGTH) if from_start else mono[0][0]
         t_end = mono[-1][0]
         dp = p1 if from_start else (p1 - p0)
-        if dp < min_dp or not len(T):
+        if dp < min_dp:
             continue
         if has_unexplained_jump(mono, R, T) is not None:
             n_jumps += 1
@@ -189,7 +189,7 @@ def log_windows(
 
         if X.sum() <= 0:
             continue
-        win_list.append(dict(reset=r5, acct=a7, dp=dp, X=X, p0=p0, p1=p1))
+        win_list.append(dict(acct=a7, dp=dp, X=X))
 
     tot_api = tot_mine_api + tot_unattr_api
     unattr_share = tot_unattr_api / tot_api if tot_api > 0 else 0.0
@@ -210,7 +210,7 @@ def fit(W: list[dict], free_cw5: bool = True, fable_mode: str = "free") -> dict:
     tot_cw5 = D[:, :, 1].sum()
     has_cw5 = free_cw5 and tot_cw1 > 0 and (tot_cw5 / tot_cw1 > 0.01)
     has_son = bool(D[:, 1].any())
-    n_fab_wins = int(sum(1 for w in W if w["X"][2].any()))
+    n_fab_wins = sum(1 for w in W if w["X"][2].any())
     has_fab = n_fab_wins > 0
     eff_mode = "flat" if (fable_mode == "free" and n_fab_wins < 3) else fable_mode
 
@@ -224,7 +224,6 @@ def fit(W: list[dict], free_cw5: bool = True, fable_mode: str = "free") -> dict:
 
     A, B, C = build_cols(0), build_cols(1), build_cols(2)
     n_base = 4 if has_cw5 else 3
-    n_fab_p = (3 if eff_mode == "free" else 1) if has_fab else 0
 
     def unpack(q):
         v = np.exp(q[:n_base])
@@ -292,13 +291,10 @@ def fit(W: list[dict], free_cw5: bool = True, fable_mode: str = "free") -> dict:
         read=read_w,
         out=out_w,
         budget=k,
-        cw5_ratio=cw5_w / 2.0,
         sonnet=s if has_son else float("nan"),
         fable_mode=eff_mode,
         rms=float(np.sqrt(np.mean(raw_err**2))),
         med_abs=float(np.median(np.abs(raw_err))),
-        n=len(W),
-        p=n_base + int(has_son) + n_fab_p,
     )
     if not has_fab:
         out |= dict(

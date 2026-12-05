@@ -47,6 +47,7 @@ import numpy as np
 
 from .pricing import API_W, LONG_PROMPT, MODELS, PRICES, ctx, price_ratio
 from .store import Store
+from .windows import WEEK
 
 SWITCH = dt.datetime(2026, 10, 27, 6, 41, 1, tzinfo=dt.UTC).timestamp()
 OPUS = MODELS["opus"]
@@ -384,7 +385,7 @@ def report(
     under fitted and API weights, under every bootstrap sample of the fit (if `fit` or `fit-log` has
     saved one), and week by week; then sweep the idle threshold over IDLE_GRID."""
     source, M = workload(S, model)
-    name, src = NAMES.get(model, model), NAMES.get(source, source)
+    name, src = NAMES[model], NAMES[source]
     if source != model:
         print(
             f"{name}: fewer than {MIN_COMPACTIONS} measured auto compactions of its own, so the Opus"
@@ -521,11 +522,10 @@ def report(
 
     # Stability: sessions grouped by the week they started.
     print("\nby week the session started, fitted weights:")
-    week = 7 * 86400
     max_t = max((rs[0]["t"] for rs in main_.values()), default=SWITCH)
     k = 0
-    while SWITCH + k * week <= max_t:
-        a, b = SWITCH + k * week, SWITCH + (k + 1) * week
+    while SWITCH + k * WEEK <= max_t:
+        a, b = SWITCH + k * WEEK, SWITCH + (k + 1) * WEEK
         k += 1
         sub = {s: rs for s, rs in main_.items() if a <= rs[0]["t"] < b}
         if not sub:
