@@ -31,12 +31,14 @@ def price_ratio(model: str, prompt: float = 0) -> list[float]:
     return [a / b for a, b in zip(p, OPUS, strict=True)]
 
 
+def speed(r: dict[str, Any]) -> float:
+    """Price multiplier of the request's speed: fast mode bills 2x."""
+    return 2.0 if r.get("speed") == "fast" else 1.0
+
+
 def model_factor(r: dict[str, Any]) -> list[float]:
-    """Per-category price of this request's model relative to Opus. Fast mode bills 2x."""
-    f = price_ratio(r["model"] or "", r["inp"] + r["cw5"] + r["cw1"] + r["cr"])
-    if r.get("speed") == "fast":
-        f = [2 * x for x in f]
-    return f
+    """Per-category price of this request's model relative to Opus, fast mode included."""
+    return [speed(r) * x for x in price_ratio(r["model"] or "", r["inp"] + r["cw5"] + r["cw1"] + r["cr"])]
 
 
 def is_sonnet(r: dict[str, Any]) -> bool:

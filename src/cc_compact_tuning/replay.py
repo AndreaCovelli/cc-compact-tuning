@@ -255,8 +255,8 @@ def simulate(main, comps, trigger, M, idle=IDLE_OFF, open_=None):
     for sid, rs in main.items():
         bts = [c["t"] for c in comps.get(sid, [])]
         so = (open_ or {}).get(sid, {})
-        post = M.get("post_s", {}).get(sid, M["post"])
-        postw = min(M.get("postw_s", {}).get(sid, M["postw"]), post)
+        post = M["post_s"].get(sid, M["post"])
+        postw = min(M["postw_s"].get(sid, M["postw"]), post)
         off, prev, prevcf, idled = 0.0, None, None, False
         for i, r in enumerate(rs):
             c = ctx(r)

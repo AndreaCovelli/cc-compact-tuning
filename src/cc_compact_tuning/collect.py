@@ -25,7 +25,7 @@ RESET = re.compile(r"(?:([A-Z][a-z]{2}) (\d{1,2}), )?(\d{1,2})(?::(\d\d))?([ap]m
 
 
 def ts(s: str) -> float:
-    return dt.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    return dt.datetime.fromisoformat(s).timestamp()
 
 
 def parse_reset(text: str, tzname: str, hit: float) -> float | None:

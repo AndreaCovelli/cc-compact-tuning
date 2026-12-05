@@ -4,6 +4,7 @@ from conftest import request
 
 from cc_compact_tuning import fit_log
 from cc_compact_tuning.pricing import CATS, model_factor
+from cc_compact_tuning.windows import parse_rate_log
 
 
 def _line(t: float, sess: str, model: str, pct: float, r5: int, acct: str) -> str:
@@ -22,8 +23,8 @@ def test_read_log_merges_saved_lines_skips_incomplete_and_future(tmp_path, empty
         + "\n20\ts\tm\t\t\t\t\n"
     )
     assert fit_log.read_log(log, empty_store) == [
-        (10.0, "s1", "opus", 40.0, 500, "900"),
-        (20.0, "s1", "opus", 42.0, 500, "900"),
+        (10.0, "s1", "opus", 40.0, 500, 10.0, "900"),
+        (20.0, "s1", "opus", 42.0, 500, 10.0, "900"),
     ]
 
 
@@ -111,8 +112,8 @@ def test_single_account_log_window_preserves_headless_requests(empty_store):
     p1 = 100.0 * float((np.array([r1[c] for c in CATS]) * model_factor(r1)) @ v)
     p2 = p1 + 100.0 * float((np.array([r2[c] for c in CATS]) * model_factor(r2)) @ v)
     rows = [
-        (101.0, "logged00", "opus", 0.0, 18_100, "acct-a"),
-        (201.0, "logged00", "opus", round(p2, 2), 18_100, "acct-a"),
+        (101.0, "logged00", "opus", 0.0, 18_100, 0.0, "acct-a"),
+        (201.0, "logged00", "opus", round(p2, 2), 18_100, 1.0, "acct-a"),
     ]
     W, _ = fit_log.log_windows(rows, empty_store, add_summaries=False, min_dp=1.0)
     assert len(W) == 1
@@ -134,8 +135,8 @@ def test_log_windows_skips_unexplained_jump(empty_store):
         "2": request(200.0, cw1=10_000) | dict(session="sessaaaa-1"),
     }
     rows = [
-        (101.0, "sessaaaa", "opus", 0.0, 18_100, "acct-a"),
-        (201.0, "sessaaaa", "opus", 20.0, 18_100, "acct-a"),
+        (101.0, "sessaaaa", "opus", 0.0, 18_100, 0.0, "acct-a"),
+        (201.0, "sessaaaa", "opus", 20.0, 18_100, 2.0, "acct-a"),
     ]
     stats: dict[str, int] = {}
     W, _ = fit_log.log_windows(rows, empty_store, add_summaries=False, stats=stats)
@@ -182,11 +183,10 @@ def test_weekly_ratio_recovers_7d_rate_and_skips_censored_and_small_windows():
     lines += ["\t".join(map(str, [900_000 + i, "s2", "opus", 5 + 5 * i, 905_000, 3, "x"])) for i in range(3)]
     lines.append("\t".join(map(str, [950_000, "s3", "opus", 50, 960_000, "", "y"])))
 
-    ws = fit_log.weekly_windows(lines)
+    ws = fit_log.weekly_windows(parse_rate_log(lines))
     assert len(ws) == 12 and {w[0] for w in ws} == {"1000000", "1604800"}
     assert all(w[1] == 87 for w in ws)
     wr = fit_log.weekly_ratio(ws)
     assert wr["ratio"] == pytest.approx(true, rel=0.05)
     assert wr["q"][0] <= wr["ratio"] <= wr["q"][2]
     assert set(wr["by_acct"]) == {"1000000", "1604800"}
-    assert fit_log.weekly_windows(lines, max_t=0.0) == []

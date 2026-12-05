@@ -44,10 +44,10 @@ def test_logs_only_changes_in_the_format_collect_reads(tmp_path):
     merge_rate_log(tmp_path / "log.tsv", S)
     assert len(S["rate_limits"]) == 3
     rows = parse_rate_log(S["rate_limits"])
-    assert sorted((r[1], r[3], r[4], r[5]) for r in rows) == [
-        ("0e19b488", 25.0, 1794486000, "1795068000"),
-        ("0e19b488", 26.0, 1794486000, "1795068000"),
-        ("a4533925", 25.0, 1794486000, "1795068000"),
+    assert sorted(r[1:2] + r[3:] for r in rows) == [
+        ("0e19b488", 25.0, 1794486000, 40.0, "1795068000"),
+        ("0e19b488", 26.0, 1794486000, 40.0, "1795068000"),
+        ("a4533925", 25.0, 1794486000, 40.0, "1795068000"),
     ]
 
 

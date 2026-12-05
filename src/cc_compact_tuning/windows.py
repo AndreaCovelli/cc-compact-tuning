@@ -15,7 +15,7 @@ appears in fewer than MIN_FABLE_WINDOWS clean windows.
 
 import collections
 import itertools
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 import numpy as np
@@ -23,32 +23,36 @@ import numpy as np
 from .pricing import API_W, CATS, MODELS, local, model_factor, row
 from .store import Store
 
+LENGTH = 5 * 3600  # a 5-hour window
+# A rate-limit log line: (t, session8, model, pct5, reset5, pct7, acct7), pct7 NaN when not logged.
+Row = tuple[float, str, str, float, int, float, str]
 SLACK = 600
 FABLE_SHARE = 0.1  # a window with at least this share of Fable (at API prices) identifies it
 MIN_FABLE_WINDOWS = 3
 UNATTR_SHARE_LIMIT = 0.05
 
 
-def parse_rate_log(lines: Iterable[str]) -> list[tuple[float, str, str, float, int, str]]:
-    """Parse rate-limit TSV lines into sorted (t, session8, model, pct5, reset5, acct7)."""
+def parse_rate_log(lines: Iterable[str]) -> list[Row]:
+    """Parse rate-limit TSV lines into sorted rows; lines without pct5, reset5 or acct7 are dropped."""
     rows = []
     for line in lines:
         p = line.rstrip("\n").split("\t")
         if len(p) < 7 or p[0] == "time" or not p[3] or not p[4] or not p[6]:
             continue
         try:
-            rows.append((float(p[0]), p[1], p[2], float(p[3]), int(float(p[4])), p[6]))
+            pct7 = float(p[5]) if p[5] else float("nan")
+            rows.append((float(p[0]), p[1], p[2], float(p[3]), int(float(p[4])), pct7, p[6]))
         except ValueError:
             continue
     return sorted(rows)
 
 
 def session_timeline(
-    rows: Iterable[tuple[float, str, str, float, int, str]],
+    rows: Iterable[Row],
 ) -> dict[str, list[tuple[float, int, str]]]:
     """Map each 8-char session prefix to sorted (t, reset5, acct7) log observations."""
     tl: dict[str, list[tuple[float, int, str]]] = collections.defaultdict(list)
-    for t, sess8, _, _, r5, a7 in rows:
+    for t, sess8, _, _, r5, _, a7 in rows:
         tl[sess8].append((t, r5, a7))
     for v in tl.values():
         v.sort()
@@ -59,13 +63,12 @@ def attribute_event(
     t: float,
     session: str,
     timeline: dict[str, list[tuple[float, int, str]]],
-    length: int = 5 * 3600,
 ) -> tuple[int, str] | None:
     """Attribute an event at `t` in `session` to its (reset5, acct7) via the session's timeline."""
     evs = timeline.get(session[:8])
     if not evs:
         return None
-    cand = [e for e in evs if e[1] - length - 300 <= t <= e[1] + 120]
+    cand = [e for e in evs if e[1] - LENGTH - 300 <= t <= e[1] + 120]
     if not cand:
         return None
     chosen = next((e for e in cand if e[0] >= t - 5), cand[-1])
@@ -80,15 +83,14 @@ def has_unexplained_jump(
     min_api_per_pp: float = 25e3,
 ) -> tuple[float, float] | None:
     """Detect a >= `min_dp` percentage jump without matching transcript tokens."""
-    if not len(T) or len(mono) < 2:
+    if not len(T):
         return None
     for (t0, p0), (t1, p1) in itertools.pairwise(mono):
         dp = p1 - p0
         if dp < min_dp:
             continue
         sub = R[np.searchsorted(T, t0 - 60) : np.searchsorted(T, t1 + 5, side="right")]
-        api = float(tokens(sub).sum(0) @ API_W) if sub else 0.0
-        per_pp = api / dp
+        per_pp = api_total(sub) / dp
         if per_pp < min_api_per_pp:
             return dp, per_pp
     return None
@@ -103,13 +105,25 @@ def tokens(reqs: list[dict[str, Any]]) -> np.ndarray:
     return X
 
 
-def build(store: Store, kind: str = "5h", length: int = 5 * 3600) -> list[dict[str, Any]]:
-    R = sorted(store["requests"].values(), key=lambda r: r["t"])
-    T = np.array([r["t"] for r in R])
-    logins = sorted(lg["t"] for lg in store["logins"].values())
-    log_rows = parse_rate_log(store.get("rate_limits") or ())
-    timeline = session_timeline(log_rows)
+def api_total(reqs: list[dict[str, Any]]) -> float:
+    """Opus-equivalent tokens of `reqs` weighed at API prices."""
+    return float(tokens(reqs).sum(0) @ API_W)
 
+
+def rising[E: tuple](evs: Iterable[E]) -> list[E]:
+    """The time-sorted entries whose percentage (second field) rises, strictly below 100%."""
+    out: list[E] = []
+    mx = -1.0
+    for e in evs:
+        if mx < e[1] < 100.0:
+            out.append(e)
+            mx = e[1]
+    return out
+
+
+def compaction_model(R: list[dict[str, Any]]) -> Callable[[dict[str, Any]], str]:
+    """Model of a compaction, from the time-sorted requests `R`: its thread's last model, else its
+    session's main thread's, else Opus."""
     thread_model: dict[tuple[str, str | None], str] = {}
     sess_model: dict[str, str] = {}
     for r in R:
@@ -117,16 +131,28 @@ def build(store: Store, kind: str = "5h", length: int = 5 * 3600) -> list[dict[s
             thread_model[(r["session"], r.get("agent"))] = r["model"]
             if not r.get("side"):
                 sess_model[r["session"]] = r["model"]
+    return lambda c: (
+        thread_model.get((c["session"], c.get("agent"))) or sess_model.get(c["session"]) or MODELS["opus"]
+    )
+
+
+def build(store: Store) -> list[dict[str, Any]]:
+    R = sorted(store["requests"].values(), key=lambda r: r["t"])
+    T = np.array([r["t"] for r in R])
+    logins = sorted(lg["t"] for lg in store["logins"].values())
+    log_rows = parse_rate_log(store.get("rate_limits") or ())
+    timeline = session_timeline(log_rows)
+    model_of = compaction_model(R)
 
     hits: dict[float, dict] = {}
     for h in sorted(store["hits"].values(), key=lambda h: h["t"]):
-        if h["kind"] == kind and h["reset"]:
+        if h["kind"] == "5h" and h["reset"]:
             hits.setdefault(h["reset"], h)  # retries repeat the hit; keep the first
     all_comps = sorted(store["compactions"].values(), key=lambda c: c["t"])
 
     out = []
     for reset, h in sorted(hits.items()):
-        start = reset - length
+        start = reset - LENGTH
         login = max((t for t in logins if t < h["t"]), default=None)
         eff = max(start, login) if login else start
         w = R[np.searchsorted(T, eff) : np.searchsorted(T, h["t"], side="right")]
@@ -139,10 +165,12 @@ def build(store: Store, kind: str = "5h", length: int = 5 * 3600) -> list[dict[s
         unattr_share = 0.0
 
         win_log = [row_l for row_l in log_rows if eff - 60 <= row_l[0] <= h["t"] + 60]
-        active = {(r5, a7) for _, _, _, _, r5, a7 in win_log if r5 >= eff - 60 and r5 - length <= h["t"] + 60}
+        active = {
+            (r5, a7) for _, _, _, _, r5, _, a7 in win_log if r5 >= eff - 60 and r5 - LENGTH <= h["t"] + 60
+        }
         accts = {a7 for _, a7 in active}
         other_r5 = [
-            r5 for r5, _ in active if abs(r5 - reset) > 60 and min(h["t"], r5) - max(eff, r5 - length) > SLACK
+            r5 for r5, _ in active if abs(r5 - reset) > 60 and min(h["t"], r5) - max(eff, r5 - LENGTH) > SLACK
         ]
         multi_active = len(accts) > 1 or bool(other_r5)
         single_acct_logged = bool(win_log) and not multi_active
@@ -151,25 +179,24 @@ def build(store: Store, kind: str = "5h", length: int = 5 * 3600) -> list[dict[s
         if multi_active:
             hit_accts = collections.Counter(
                 a7
-                for t_l, _, _, _, r5, a7 in log_rows
+                for t_l, _, _, _, r5, _, a7 in log_rows
                 if eff - 60 <= t_l <= h["t"] + 300 and abs(r5 - reset) <= 60
             )
             hit_acct = hit_accts.most_common(1)[0][0] if hit_accts else None
             if hit_acct is not None:
                 mine, unattr = [], []
                 for r in w:
-                    attr = attribute_event(r["t"], r["session"], timeline, length)
+                    attr = attribute_event(r["t"], r["session"], timeline)
                     if attr is not None and attr[1] == hit_acct and abs(attr[0] - reset) <= 60:
                         mine.append(r)
                     elif attr is None:
                         unattr.append(r)
                 mine_comps = []
                 for c in comps_w:
-                    attr = attribute_event(c["t"], c["session"], timeline, length)
+                    attr = attribute_event(c["t"], c["session"], timeline)
                     if attr is not None and attr[1] == hit_acct and abs(attr[0] - reset) <= 60:
                         mine_comps.append(c)
-                mine_api = float(tokens(mine).sum(0) @ API_W) if mine else 0.0
-                unattr_api = float(tokens(unattr).sum(0) @ API_W) if unattr else 0.0
+                mine_api, unattr_api = api_total(mine), api_total(unattr)
                 tot_api = mine_api + unattr_api
                 unattr_share = unattr_api / tot_api if tot_api > 0 else 0.0
                 attributed = True
@@ -184,18 +211,13 @@ def build(store: Store, kind: str = "5h", length: int = 5 * 3600) -> list[dict[s
 
         if attributed:
             own_log = sorted(
-                (r_l[0], r_l[3]) for r_l in win_log if r_l[5] == hit_acct and abs(r_l[4] - reset) <= 60
+                (r_l[0], r_l[3]) for r_l in win_log if r_l[6] == hit_acct and abs(r_l[4] - reset) <= 60
             )
         elif single_acct_logged:
             own_log = sorted((r_l[0], r_l[3]) for r_l in win_log)
         else:
             own_log = []
-        mono, mx = [], -1.0
-        for t_l, p5 in own_log:
-            if mx < p5 < 100.0:
-                mono.append((t_l, p5))
-                mx = p5
-        jump = has_unexplained_jump(mono, R, T)
+        jump = has_unexplained_jump(rising(own_log), R, T)
         if jump is not None:
             flags.append(f"unexplained +{jump[0]:.0f}% jump in rate-limit log (external usage)")
 
@@ -213,11 +235,7 @@ def build(store: Store, kind: str = "5h", length: int = 5 * 3600) -> list[dict[s
                 agent=c.get("agent"),
                 pre=c.get("pre"),
                 trigger=c.get("trigger"),
-                model=(
-                    thread_model.get((c["session"], c.get("agent")))
-                    or sess_model.get(c["session"])
-                    or MODELS["opus"]
-                ),
+                model=model_of(c),
             )
             for c in comps_w
         ]

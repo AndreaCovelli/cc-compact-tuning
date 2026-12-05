@@ -7,7 +7,7 @@ from conftest import request
 
 from cc_compact_tuning import replay, store
 
-M = dict(g=2e3, post=40e3, postw=30e3, inp=3.5e3, cw=1e3, rf=0.97, out=6e3)
+M = dict(g=2e3, post=40e3, postw=30e3, inp=3.5e3, cw=1e3, rf=0.97, out=6e3, post_s={}, postw_s={})
 
 
 def growing_session(n=100, start=20e3):

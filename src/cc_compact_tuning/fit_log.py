@@ -28,24 +28,30 @@ import numpy as np
 from scipy.optimize import least_squares
 
 from . import replay, store
-from .fit import LOG_F_BOUNDS, TIE, resample_clusters
-from .pricing import API_W, CATS, MODELS, local, model_factor, price_ratio, row
+from .fit import LOG_F_BOUNDS, TIE, resample_clusters, summary_tokens
+from .pricing import CATS, MODELS, local, model_factor, price_ratio, row, speed
 from .store import Store
 from .windows import (
+    LENGTH,
     UNATTR_SHARE_LIMIT,
+    Row,
+    api_total,
     attribute_event,
+    build,
+    compaction_model,
     has_unexplained_jump,
     parse_rate_log,
+    rising,
     session_timeline,
 )
 
 LOG_W_BOUNDS = (-23.0, -5.0)
 LOG_R_BOUNDS = (-27.0, -5.0)
+# Weights the synthetic log is made from: Opus per input token, Sonnet factor, Fable (1h write, read, output).
+SYNTHETIC_W = dict(budget=9.5e6, cw5=1.9, read=0.036, out=7.0, sonnet=1.6, fable=(7.0, 0.108, 24.5))
 
 
-def read_log(
-    path: Path, S: Store, max_t: float | None = None
-) -> list[tuple[float, str, str, float, int, str]]:
+def read_log(path: Path, S: Store, max_t: float | None = None) -> list[Row]:
     """Lines of the log merged with those collect.py saved, sorted and capped at `max_t`."""
     rows = parse_rate_log(_log_lines(path, S))
     max_t = _max_t(S, max_t)
@@ -69,37 +75,23 @@ def _max_t(S: Store, max_t: float | None) -> float | None:
     return max_t
 
 
-def weekly_windows(
-    lines: set[str] | list[str], max_t: float | None = None, min_dp: float = 15.0
-) -> list[tuple[str, float, float]]:
+def weekly_windows(rows: list[Row], min_dp: float = 15.0) -> list[tuple[str, float, float]]:
     """(acct7, 5h rise, 7d rise) per (reset5, acct7) window whose 5h percentage rose `>= min_dp`.
 
     Uses the rows of the monotonic 5h progression strictly below 100% (as `log_windows`) and the
-    7d percentage on its first and last row.
+    7d percentage on its first and last row; rows without a 7d percentage are left out.
     """
     by_win: dict[tuple[int, str], list[tuple[float, float, float]]] = collections.defaultdict(list)
-    for line in lines:
-        p = line.rstrip("\n").split("\t")
-        if len(p) < 7 or p[0] == "time" or not all(p[i] for i in (3, 4, 5, 6)):
-            continue
-        try:
-            t, p5, r5, p7 = float(p[0]), float(p[3]), int(float(p[4])), float(p[5])
-        except ValueError:
-            continue
-        if max_t is None or t <= max_t:
-            by_win[(r5, p[6])].append((t, p5, p7))
+    for t, _, _, p5, r5, p7, a7 in rows:
+        if not np.isnan(p7):
+            by_win[(r5, a7)].append((t, p5, p7))
     out = []
     for (_, a7), evs in sorted(by_win.items()):
         evs.sort()
-        mono: list[tuple[float, float]] = []
-        mx = -1.0
-        for _, p5, p7 in evs:
-            if mx < p5 < 100.0:
-                mono.append((p5, p7))
-                mx = p5
+        mono = rising(evs)
         if len(mono) < 2:
             continue
-        d5, d7 = mono[-1][0] - mono[0][0], mono[-1][1] - mono[0][1]
+        d5, d7 = mono[-1][1] - mono[0][1], mono[-1][2] - mono[0][2]
         if d5 >= min_dp and d7 >= 0:
             out.append((a7, d5, d7))
     return out
@@ -128,7 +120,7 @@ def weekly_ratio(ws: list[tuple[str, float, float]], n_boot: int = 500) -> dict:
 
 
 def log_windows(
-    rows: list[tuple[float, str, str, float, int, str]],
+    rows: list[Row],
     S: Store,
     add_summaries: bool = True,
     min_dp: float = 15.0,
@@ -137,18 +129,12 @@ def log_windows(
     """Build whole-window (reset5, acct7) observations with raw per-model token matrices."""
     timeline = session_timeline(rows)
     by_win: dict[tuple[int, str], list[tuple[float, float, str]]] = collections.defaultdict(list)
-    for t, sess8, _, pct5, r5, a7 in rows:
+    for t, sess8, _, pct5, r5, _, a7 in rows:
         by_win[(r5, a7)].append((t, pct5, sess8))
 
     R = sorted(S["requests"].values(), key=lambda r: r["t"])
     T = np.array([r["t"] for r in R])
-    thread_model: dict[tuple[str, str | None], str] = {}
-    sess_model: dict[str, str] = {}
-    for r in R:
-        if r.get("model"):
-            thread_model[(r["session"], r.get("agent"))] = r["model"]
-            if not r.get("side"):
-                sess_model[r["session"]] = r["model"]
+    model_of = compaction_model(R)
 
     meas = replay.measure_all(S) if add_summaries else {}
     opus_m = meas.get(MODELS["opus"])
@@ -162,17 +148,12 @@ def log_windows(
 
     for (r5, a7), evs in sorted(by_win.items()):
         evs.sort()
-        mono: list[tuple[float, float]] = []
-        mx = -1.0
-        for t, p5, _ in evs:
-            if mx < p5 < 100.0:
-                mono.append((t, p5))
-                mx = p5
+        mono = [(t, p5) for t, p5, _ in rising(evs)]
         if len(mono) < 2:
             continue
         p0, p1 = mono[0][1], mono[-1][1]
         from_start = p0 <= 1.0
-        t_start = (r5 - 5 * 3600) if from_start else mono[0][0]
+        t_start = (r5 - LENGTH) if from_start else mono[0][0]
         t_end = mono[-1][0]
         dp = p1 if from_start else (p1 - p0)
         if dp < min_dp or not len(T):
@@ -184,13 +165,13 @@ def log_windows(
         # Did any other (reset5, acct7) overlap [t_start - 60, t_end + 60]?
         other_active = any(
             (r5_o != r5 or a7_o != a7) and t_start - 60 <= t_o <= t_end + 60
-            for t_o, _, _, _, r5_o, a7_o in rows
+            for t_o, _, _, _, r5_o, _, a7_o in rows
         )
 
         i_start = np.searchsorted(T, t_start, side="left" if from_start else "right")
         w_reqs = R[i_start : np.searchsorted(T, t_end, side="right")]
-        c_start = np.searchsorted(CT, t_start, side="left" if from_start else "right") if len(CT) else 0
-        w_comps = comps[c_start : np.searchsorted(CT, t_end, side="right")] if len(CT) else []
+        c_start = np.searchsorted(CT, t_start, side="left" if from_start else "right")
+        w_comps = comps[c_start : np.searchsorted(CT, t_end, side="right")]
 
         if other_active:
             mine_reqs, unattr_reqs = [], []
@@ -200,13 +181,7 @@ def log_windows(
                     mine_reqs.append(r)
                 elif attr is None:
                     unattr_reqs.append(r)
-            mine_api = sum(
-                float(np.array([r[c] for c in CATS]) @ (np.array(model_factor(r)) * API_W)) for r in mine_reqs
-            )
-            unattr_api = sum(
-                float(np.array([r[c] for c in CATS]) @ (np.array(model_factor(r)) * API_W))
-                for r in unattr_reqs
-            )
+            mine_api, unattr_api = api_total(mine_reqs), api_total(unattr_reqs)
             tot_mine_api += mine_api
             tot_unattr_api += unattr_api
             denom = mine_api + unattr_api
@@ -222,25 +197,14 @@ def log_windows(
                 f = model_factor(r)
                 X[0] += [r[c] * f[k] for k, c in enumerate(CATS)]
             else:
-                sp = 2.0 if r.get("speed") == "fast" else 1.0
-                X[ri] += [r[c] * sp for c in CATS]
+                X[ri] += [r[c] * speed(r) for c in CATS]
 
         if opus_m is not None:
             for c in w_comps:
-                pre = c.get("pre") or 168_000
-                m = (
-                    thread_model.get((c["session"], c.get("agent")))
-                    or sess_model.get(c["session"])
-                    or MODELS["opus"]
-                )
-                M = meas.get(m, opus_m)
-                vec = np.array([M["inp"], 0.0, M["cw"], M["rf"] * pre, M["out"]])
-                ri = 1 if m.startswith("claude-sonnet") else 2 if m.startswith("claude-fable") else 0
-                if ri == 0:
-                    pr = price_ratio(m, M["inp"] + M["cw"] + M["rf"] * pre)
-                    X[0] += vec * pr
-                else:
-                    X[ri] += vec
+                m = model_of(c)
+                vec = summary_tokens(c, m, meas, opus_m)
+                ri = row({"model": m})
+                X[ri] += vec * price_ratio(m, vec[:4].sum()) if ri == 0 else vec
 
         if X.sum() <= 0:
             continue
@@ -399,18 +363,14 @@ def fit(W: list[dict], free_cw5: bool = True, fable_mode: str = "free") -> dict:
     return out
 
 
-def synthetic(
-    S: Store, w_true: dict | None = None
-) -> tuple[list[tuple[float, str, str, float, int, str]], Store]:
+def synthetic(S: Store) -> tuple[list[Row], Store]:
     """Build a 2-account synthetic log and matching store from clean/Fable hit windows.
 
     Windows are placed onto clean non-colliding timestamps with two concurrent accounts (plus a
     mid-session account switch) and capped below 95% so no window saturates or bleeds across hits.
+    The weights are SYNTHETIC_W.
     """
-    from .windows import build
-
-    if w_true is None:
-        w_true = dict(budget=9.5e6, cw5=1.9, read=0.036, out=7.0, sonnet=1.6, fable=(7.0, 0.108, 24.5))
+    w_true = SYNTHETIC_W
     bud = w_true["budget"]
     v_opus = np.array([1.0, w_true["cw5"], 2.0, w_true["read"], w_true["out"]]) / bud
     fw, fr, fo = w_true["fable"]
@@ -418,7 +378,7 @@ def synthetic(
     s_fac = w_true["sonnet"]
 
     R = sorted(S["requests"].values(), key=lambda r: r["t"])
-    rows: list[tuple[float, str, str, float, int, str]] = []
+    rows: list[Row] = []
     S_syn = store.empty()
     req_id = 0
     ws = [w for w in build(S) if not any("Fable" not in fl for fl in w["flags"])]
@@ -432,17 +392,10 @@ def synthetic(
         for j, r in enumerate(w_reqs):
             ri = row(r)
             if ri == 0:
-                f = model_factor(r)
-                x = np.array([r[c] * f[i] for i, c in enumerate(CATS)])
-                delta = 100.0 * float(x @ v_opus)
-            elif ri == 1:
-                sp = 2.0 if r.get("speed") == "fast" else 1.0
-                x = np.array([r[c] * sp for c in CATS])
-                delta = 100.0 * s_fac * 0.5 * float(x @ v_opus)
-            else:
-                sp = 2.0 if r.get("speed") == "fast" else 1.0
-                x = np.array([r[c] * sp for c in CATS])
-                delta = 100.0 * float(x @ v_fab)
+                x, v = np.array(model_factor(r)) * [r[c] for c in CATS], v_opus
+            else:  # Sonnet and Fable in their own tokens
+                x, v = speed(r) * np.array([r[c] for c in CATS]), s_fac * 0.5 * v_opus if ri == 1 else v_fab
+            delta = 100.0 * float(x @ v)
             if pct + delta >= 95.0:
                 break
             pct += delta
@@ -450,10 +403,12 @@ def synthetic(
             sess = f"syn{k:02d}-{j % 3}-sess"
             S_syn["requests"][str(req_id)] = dict(r, t=t_req, session=sess)
             req_id += 1
-            rows.append((t_req + 1.0, sess[:8], r["model"] or "opus", round(pct), reset_int, acct))
+            rows.append(
+                (t_req + 1.0, sess[:8], r["model"] or "opus", round(pct), reset_int, float("nan"), acct)
+            )
     if S_syn["requests"]:
         # Simulate a mid-session account switch on syn00-0-sess in a much later window.
-        rows.append((10_000_000.0, "syn00-0-", "opus", 12.0, 10_018_000, "acct-other"))
+        rows.append((10_000_000.0, "syn00-0-", "opus", 12.0, 10_018_000, float("nan"), "acct-other"))
     return sorted(rows), S_syn
 
 
@@ -470,8 +425,7 @@ def _show_fit(label: str, f: dict) -> None:
 def report(S: Store, data_dir: Path, log: Path, synthetic_log: bool = False) -> None:
     """Fit whole windows from the rate-limit log, bootstrap by 7d account, and save `bootstrap_log.npz`."""
     if synthetic_log:
-        w_true = dict(budget=9.5e6, cw5=1.9, read=0.036, out=7.0, sonnet=1.6, fable=(7.0, 0.108, 24.5))
-        rows, S_syn = synthetic(S, w_true)
+        rows, S_syn = synthetic(S)
         print(
             f"synthetic log (2 concurrent accounts): {len(rows)} lines; "
             f"true cw5=1.90, read=0.036, out=7.0, son=x1.6, "
@@ -551,7 +505,7 @@ def report(S: Store, data_dir: Path, log: Path, synthetic_log: bool = False) -> 
         print(f"  {label_k:12s} " + " / ".join(f"{x:{fmt}}" for x in q))
 
     if not synthetic_log:
-        ws = weekly_windows(_log_lines(log, S), _max_t(S, None))
+        ws = weekly_windows(rows)
         if len(ws) >= 3:
             wr = weekly_ratio(ws)
             acc = sorted(wr["by_acct"].values())
@@ -567,16 +521,4 @@ def report(S: Store, data_dir: Path, log: Path, synthetic_log: bool = False) -> 
         data_dir / "bootstrap_log.npz",
         opus_w=np.array(B_opus, float),
         fable_w=np.array(B_fab, float) if B_fab else np.empty((0, 3), float),
-    )
-    # Backward-compatible 7-column npy
-    np.save(
-        data_dir / "bootstrap_log.npy",
-        np.array(
-            [
-                (r, o, 0.0, 0.0, s, 0.0, fw)
-                for r, o, s, fw in zip(
-                    vals["read"], vals["out"], vals["sonnet"], vals["fable_w"], strict=True
-                )
-            ]
-        ),
     )

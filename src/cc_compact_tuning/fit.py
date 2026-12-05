@@ -25,13 +25,12 @@ import numpy as np
 from scipy.optimize import least_squares
 
 from . import replay
-from .pricing import API_W, MODELS, OPUS, PRICES, price_ratio
+from .pricing import API_W, MODELS, price_ratio, row
 from .store import Store
 from .windows import FABLE_SHARE, build
 
 TIE = np.array([0.5, 0.625, 1, 0, 0])  # inp, cw5, cw1 move together
-SONNET_API = PRICES["claude-sonnet-5-5"][0] / OPUS[0]  # 0.5: a Sonnet token in Opus tokens at API prices
-FABLE_API = PRICES["claude-fable-5-2"][0] / OPUS[0]  # 2, except cache reads (1)
+SONNET_API = price_ratio(MODELS["sonnet"])[0]  # 0.5: a Sonnet token in Opus tokens at API prices
 LOG_W_BOUNDS = (-30.0, 0.0)
 LOG_F_BOUNDS = (-4.0, 4.0)
 WEEK = 7 * 86400
@@ -50,6 +49,13 @@ def resample_clusters(rng: np.random.Generator, keys: Sequence[Hashable]) -> np.
     return np.array([i for p in picks for i in members[p]], dtype=int)
 
 
+def summary_tokens(c: dict, model: str, meas: dict[str, dict], opus_m: dict) -> np.ndarray:
+    """Tokens [inp, cw5, cw1, cr, out] of compaction `c`'s summary request in `model`'s own tokens,
+    from that model's measurements, or Opus's when it has too few."""
+    M = meas.get(model, opus_m)
+    return np.array([M["inp"], 0.0, M["cw"], M["rf"] * (c.get("pre") or 168_000), M["out"]])
+
+
 def with_summaries(ws: list[dict], store: Store) -> tuple[list[dict], bool]:
     """Add measured compaction summary requests to each window's token matrix."""
     meas = replay.measure_all(store)
@@ -59,13 +65,9 @@ def with_summaries(ws: list[dict], store: Store) -> tuple[list[dict], bool]:
     out = []
     for w in ws:
         X = w["X"].copy()
-        for c in w.get("compaction_events", ()):
-            pre = c.get("pre") or 168_000
-            model = c.get("model") or MODELS["opus"]
-            M = meas.get(model, opus_m)
-            pr = price_ratio(model, M["inp"] + M["cw"] + M["rf"] * pre)
-            ri = 1 if model.startswith("claude-sonnet") else 2 if model.startswith("claude-fable") else 0
-            X[ri] += np.array([M["inp"], 0.0, M["cw"], M["rf"] * pre, M["out"]]) * pr
+        for c in w["compaction_events"]:
+            vec = summary_tokens(c, c["model"], meas, opus_m)
+            X[row(c)] += vec * price_ratio(c["model"], vec[:4].sum())
         tot = float(X.sum(0) @ API_W)
         fable = float(X[2] @ API_W / tot) if tot > 0 else w.get("fable", 0.0)
         out.append(dict(w, X=X, fable=fable))
@@ -73,9 +75,7 @@ def with_summaries(ws: list[dict], store: Store) -> tuple[list[dict], bool]:
 
 
 def design(w, sonnet=1.0, fable=1.0):
-    X = w["X"][0] + sonnet * w["X"][1]
-    if len(w["X"]) > 2:
-        X = X + fable * w["X"][2]
+    X = w["X"][0] + sonnet * w["X"][1] + fable * w["X"][2]
     return np.array([X @ TIE, X[3], X[4]])  # columns: write group, read, output
 
 
@@ -165,32 +165,22 @@ def date_step_check(ws: list[dict]) -> dict | None:
     if is_late.all() or not is_late.any():
         return None
 
-    def res_step(q):
-        v, s, b_late = np.exp(q[:3]), float(np.exp(q[3])), float(np.exp(q[4]))
-        return np.array(
-            [
-                np.log(design(w, s, 1.0) @ v) - (np.log(b_late) if late else 0.0)
-                for w, late in zip(ws, is_late, strict=True)
-            ]
-        )
-
-    def res_both(q):
-        v, s, fab, b_late = np.exp(q[:3]), float(np.exp(q[3])), float(np.exp(q[4])), float(np.exp(q[5]))
-        return np.array(
-            [
-                np.log(design(w, s, fab) @ v) - (np.log(b_late) if late else 0.0)
-                for w, late in zip(ws, is_late, strict=True)
-            ]
-        )
+    def res(q, fab):
+        """Log budget share, with the log budget step q[-1] taken off the late windows."""
+        v, s = np.exp(q[:3]), np.exp(q[3])
+        return np.log([design(w, s, fab) @ v for w in ws]) - q[-1] * is_late
 
     lo3, hi3 = [LOG_W_BOUNDS[0]] * 3, [LOG_W_BOUNDS[1]] * 3
+    lo_f, hi_f = LOG_F_BOUNDS
     r_step = least_squares(
-        res_step, np.log([2e-7, 5e-9, 5e-7, 1.0, 1.0]), bounds=(lo3 + [-4.0, -4.0], hi3 + [4.0, 4.0])
+        lambda q: res(q, 1.0),
+        np.log([2e-7, 5e-9, 5e-7, 1.0, 1.0]),
+        bounds=(lo3 + [lo_f] * 2, hi3 + [hi_f] * 2),
     )
     r_both = least_squares(
-        res_both,
+        lambda q: res(q, np.exp(q[4])),
         np.log([2e-7, 5e-9, 5e-7, 1.0, 1.5, 1.0]),
-        bounds=(lo3 + [-4.0, -4.0, -4.0], hi3 + [4.0, 4.0, 4.0]),
+        bounds=(lo3 + [lo_f] * 3, hi3 + [hi_f] * 3),
     )
     JB = r_both.jac
     cov = np.linalg.pinv(JB.T @ JB)
