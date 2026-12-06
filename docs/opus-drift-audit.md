@@ -14,12 +14,15 @@ separating Claude Code harness and user-config changes from model behavior.
   interrupts, apologies, `Bash` errors, edit churn, post-edit test runs, and steps/tools per
   prompt are all flat; `Edit` error rate improved (`-1.60pp/30d`, $p = 0.0099$).
 - **Thinking depth and verbosity:** Two sharp downward steps and zero gradual drift:
-  1. **2026-11-10 (`v2.1.319` → `v2.1.322`):** Thinking tokens stepped down `~12–18%` per
-     message (`~25%` per prompt), deep-reasoning turns (`>500` thinking tokens) fell `~22–26%`
-     relative to baseline, and zero-thinking turns rose `+4pp`, coinciding overnight with a
-     beta flip and removal of the progress-update system-prompt instruction. Because the
-     version switch had no same-day overlap, local logs cannot definitively split harness
-     effects from a simultaneous server-side retune of adaptive thinking.
+  1. **2026-11-10 (following `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` at `2026-11-09 22:37 UTC`):**
+     Thinking tokens stepped down `~12–18%` per message (`~25%` per prompt), deep-reasoning
+     turns (`>500` thinking tokens) fell `~22–26%` relative to baseline, and zero-thinking
+     turns rose `+4pp`. Same-version `v2.1.321` transcripts confirm that enabling this flag
+     (skipping `/api/claude_cli/bootstrap` `client_data`/`atis` and disabling GrowthBook
+     feature flags—including the disk cache—so flags/betas reverted to built-in code defaults)
+     caused the overnight beta and system-prompt switch, making the client flag toggle the
+     primary candidate cause rather than a version upgrade or model nerf (though observational
+     logs cannot strictly rule out a simultaneous server-side change without unsetting the flag).
   2. **2026-12-01 (`11:27 UTC`):** A second drop in reply length and thinking depth aligned
      with adding a conciseness section (`## Length`) to the user's `~/.claude/CLAUDE.md`.
 
@@ -171,18 +174,32 @@ reveals four distinct harness/config shifts across `v2.1.296`–`v2.1.337`:
    `message-threads-2026-08-12`. Thinking was stable within `A`: `th0%` `25.9%` (Oct 14–18),
    `27.6%` (Oct 19–25), `29.8%` (Oct 26–Nov 1), `26.0%` (Nov 2–9); median thinking `104`, `86`,
    `84`, `108`.
-2. **`B` (Oct 26 – Nov 9, long-prompt A/B test, `n = 10,968`):** A ~15K-char XML system prompt
-   (`v2.1.310`–`v2.1.316`) temporarily increased mid-loop text attached to tool calls (`+8.7pp`).
-3. **`C` → `D` (Nov 10 overnight switch, `v2.1.319` → `v2.1.322`, then `v2.1.328` on Nov 19):**
-   - Between Nov 9 (`718/718` requests with `inline-tools-2026-09-15`) and Nov 10 (`0/1,170`),
-     Claude Code dropped `inline-tools-2026-09-15`, `advisor-tool-2026-03-01`, and
-     `message-threads-2026-08-12`, added `tool-provenance-2026-10-26`, and **removed the
-     system-prompt instruction** telling the assistant to announce its plan before starting and
-     give short progress updates alongside tool calls.
-   - `C` (`v2.1.322`–`v2.1.327`, Nov 10–18, `n = 8,487`) also had a shorter block 1 (`1,229`
+2. **`B` (Oct 26 – Nov 9, long-prompt A/B test, `n = 10,968`):** A GrowthBook-gated ~15K-char
+   XML system prompt (`v2.1.310`–`v2.1.319`, `block 1 = 2,876` chars) that explicitly instructed
+   the assistant to announce its plan before the first tool call and give brief progress updates
+   while working—driving the `+8.7pp` jump in mid-loop text attached to tool calls. That
+   instruction appeared only in `B`, not in normal baseline `A`.
+3. **`C` → `D` (Nov 9 `22:37 UTC` flag toggle, then `v2.1.328` on Nov 19):**
+   - At `2026-11-09 22:37 UTC`, the user set `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` to
+     opt out of server-side `atis` (`x-cc-atis`) experiments (previously seen in `a40` and `add`
+     enrollments). Inspecting the `v2.1.337` binary confirms this flag skips
+     `/api/claude_cli/bootstrap` (`0` non-empty `atis` IDs across `1,244` subsequent sessions /
+     `18,616` `atis-latch` records) and disables GrowthBook evaluation—ignoring the frozen
+     `~/.claude.json` disk cache unless `CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF=1` is set.
+   - Same-version `v2.1.321` transcripts from before vs. after the flag prove that reverting
+     GrowthBook flags to built-in code defaults—not upgrading `v2.1.319` → `v2.1.322`—caused
+     the overnight switch between Nov 9 (`718/718` requests with `inline-tools-2026-09-15`) and
+     Nov 10 (`0/1,170`): Regime `B` ended immediately, `inline-tools-2026-09-15`
+     (`tengu_brisk_meadow`), `advisor-tool-2026-03-01`, and `message-threads-2026-08-12`
+     dropped, `tool-provenance-2026-10-26` (`tengu_snappy_noodle`) turned on, and
+     GrowthBook-gated prompt sections (`<pasted_content>` guidance in block 1;
+     `tengu_ultrareview_awareness` and `EndConversation` text in block 2) disappeared. Request
+     `params` (`model`, `max_tokens`, `thinking: {type: adaptive, display: updates}`,
+     `context_management`, `output_config: {effort: high}`) did not change.
+   - `C` (`v2.1.321`–`v2.1.327`, Nov 10–18, `n = 8,487`) ran with the shorter block 1 (`1,229`
      chars); `D` (`v2.1.328`–`v2.1.332`, Nov 19–30, `n = 15,479`) restored block 1 to `2,025`
-     chars and added a privacy notice, without restoring the progress-update line or dropped
-     betas.
+     chars once `<pasted_content>` became default-on in code and added a privacy notice, while
+     the GrowthBook-gated betas remained off.
 4. **`E` (Dec 1 `11:27 UTC` – Dec 6, `n = 3,865`):** The user added a `## Length` conciseness
    section to `~/.claude/CLAUDE.md` (following position-holding rules on Nov 23 and scope/assumption
    rules on Nov 27). Separately, `effort=xhigh` appeared on `133` interactive Opus messages in
@@ -227,17 +244,24 @@ immediately on `2026-11-10` (`+0.047`) and stayed positive on **25 of 26 days** 
 
 ### Interpretation
 
-- **Mid-loop chatter (`P(text > 0)` on `tool_use`):** Fully explained by Claude Code deleting
-  the plan/progress-update system-prompt instruction on Nov 10.
+- **Mid-loop chatter (`P(text > 0)` on `tool_use`):** Regime `B`'s `+8.7pp` surge came from
+  its explicit plan/progress-update instruction, which ended when
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` disabled GrowthBook on Nov 9. Relative to
+  baseline `A`, mid-loop chatter dipped only slightly in `C` (`-2.4pp`, non-significant) before
+  falling further in `D` (`-7.8pp`) after `v2.1.328` and later `CLAUDE.md` additions.
 - **Dec 1 verbosity and thinking drop:** Explained by the user's `## Length` rule in
   `CLAUDE.md` (first appearing at `2026-12-01T11:27Z`, reaching 100% of sessions on Dec 2).
 - **Nov 10 thinking drop:** Remains even on silent `tool_use` turns (`text == 0`), on first
   turns after user prompts, and after block-1 prompt length was restored on Nov 19 (`D`).
-  Because `v2.1.319` and `v2.1.322` did not overlap on Nov 10, observational transcripts cannot
-  distinguish whether dropping `inline-tools` / `advisor-tool` / progress-update guidance
-  directly lowered adaptive thinking or whether Anthropic concurrently retuned Opus 5.5's
-  adaptive thinking server-side. Either way, the reduced thinking budget did not degrade
-  observed coding outcomes, error rates, or friction.
+  Because the discrete step aligns to the exact hour of enabling
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` (confirmed on `v2.1.321`), switching from
+  GrowthBook-rolled-out defaults and `client_data` (dropping `inline-tools-2026-09-15`,
+  `advisor-tool-2026-03-01`, and `message-threads-2026-08-12`; enabling
+  `tool-provenance-2026-10-26`) to built-in code defaults is the primary candidate cause—not a
+  `v2.1.319` → `v2.1.322` upgrade or Opus nerf. Because the flag stayed enabled afterward,
+  observational transcripts still cannot strictly rule out a simultaneous server-side retune
+  without re-testing with the flag unset. Either way, the reduced thinking budget did not
+  degrade observed coding outcomes, error rates, or friction.
 
 ### Other cohorts
 
@@ -254,6 +278,8 @@ immediately on `2026-11-10` (`+0.047`) and stayed positive on **25 of 26 days** 
   difficulty.
 - **Redacted reasoning text:** Only thinking *token counts* are observable, not the quality or
   structure of the reasoning inside thinking blocks.
-- **No version overlap on Nov 10:** The `v2.1.319` → `v2.1.322` upgrade flipped overnight,
-  leaving the Nov 10 thinking step confounded between client harness changes (betas/system
-  prompt) and any same-day server-side change.
+- **One-way flag toggle on Nov 9:** Same-version `v2.1.321` sessions isolate the Nov 10
+  beta/prompt switch to enabling `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, but because
+  the flag stayed on continuously afterward, observational logs cannot strictly separate its
+  effect on adaptive thinking from any hypothetical same-day server-side change without
+  toggling the flag back.
