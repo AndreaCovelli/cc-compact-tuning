@@ -60,7 +60,7 @@ IDLE_OFF = np.inf
 IDLE_DEFAULT = 200e3  # Claude Code's default idle threshold
 IDLE_GRID = (*(100e3 + 10e3 * i for i in range(11)), IDLE_OFF)  # 100K is Claude Code's lowest
 
-FITTED_W = [1, 2.03, 2, 0.0372, 7.82]  # input, 5m write, 1h write, read, output (per Opus token, fit-log)
+FITTED_W = [1, 2.03, 2, 0.0369, 8.02]  # input, 5m write, 1h write, read, output (per Opus token, fit-log)
 FITTED_MODEL_W: dict[str, list[float]] = {
     MODELS["fable"]: [1, 2.03, 2, 0.0227, 5.72],
 }  # per-model fitted weights in that model's own tokens (fit-log)
