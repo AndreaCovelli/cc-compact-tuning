@@ -9,10 +9,15 @@ separating Claude Code harness and user-config changes from model behavior.
 - **Usage limits and quota:** No nerf. Five-hour hit budgets (Oct 15–Nov 30), five-hour
   rate-limit log residuals (Nov 12–Dec 6), and the 7-day-to-5-hour ratio are all flat within
   about ±1–2% ($p > 0.39$ on every trend test).
-- **Task quality, reliability, and coding rigor:** No degradation quantitatively or in a
-  qualitative audit of paired early-vs-late and high-friction sessions. User pushback,
+- **Task quality, reliability, output integrity, and coding rigor:** No degradation quantitatively
+  or in a qualitative audit of paired early-vs-late and high-friction sessions. User pushback,
   interrupts, apologies, `Bash` errors, edit churn, post-edit test runs, and steps/tools per
-  prompt are all flat; `Edit` error rate improved (`-1.60pp/30d`, $p = 0.0099$).
+  prompt are all flat; `Edit` error rate improved (`-1.60pp/30d`, $p = 0.0099$). A full-corpus
+  output-integrity scan (`15.69M` characters) found zero garbled text, script switches,
+  repetition loops, stutters, or `max_tokens` truncations (only one hallucinated
+  `<system-reminder>` tag on Nov 13 and one inline mid-sentence self-correction on Nov 26); a
+  Nov 23 jump in explicit `Correction:` / reversal notices comes from adding position-holding
+  rules to `CLAUDE.md` that day.
 - **Thinking depth and verbosity:** Two sharp downward steps and zero gradual drift:
   1. **2026-11-10 (following `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` at `2026-11-09 22:37 UTC`):**
      Thinking tokens stepped down `~12–18%` per message (`~25%` per prompt), deep-reasoning
@@ -50,6 +55,14 @@ No message text, personal project names, or transcript excerpts are stored in th
   summaries (`isCompactSummary` / continuation prefix) and strips `<pasted_content>` blocks,
   because the 2026-10-27 switch to a 200K compaction window tripled continuation summaries and
   otherwise creates a spurious pushback spike.
+- **Output-integrity scan:** Swept all `2,235` transcripts through Dec 6 (`66,369` deduplicated
+  `claude-opus-5-5` messages, `23,547` text-bearing, `15.69M` output characters) for encoding or
+  control glitches, mojibake, unexpected foreign scripts absent from session user/tool input,
+  leaked system/XML tags, repetition loops, double-word stutters, malformed prose tokens,
+  `max_tokens` truncations, unclosed code fences, corrupted `Write`/`Edit` inputs, inline
+  mid-sentence self-corrections, and explicit prior-claim reversal notices. Every regex hit was
+  manually inspected to filter out markdown layout, code/LaTeX, proper nouns, and discussions of
+  encoding or bugs.
 - **Quota data:** In-memory merge of `store.json.gz` with Dec 3–6 transcripts and the full
   status-line `rate-limits.tsv` (`75,883` requests, `169` hits, `11,730` rate-limit lines,
   `2026-11-12` to `2026-12-06`), evaluated with [`fit.py`](../src/cc_compact_tuning/fit.py) and
@@ -143,6 +156,41 @@ Project fixed-effects linear trends (interactive `effort=high`/pre-API, session-
 The Dec 1–6 drop in web/search calls coincides with a Nov 29 user edit to the shopping-research
 skill explicitly reducing search calls, and more follow-up Q&A turns in that week.
 
+### Output integrity and self-corrections
+
+Across all `66,369` deduplicated Opus messages (`23,547` text-bearing, `15.69M` characters across
+`2,235` transcripts through Dec 6), manual verification of every automated hit shows no garbled
+output or token-corruption drift:
+
+| Check | Real glitches | Notes |
+|---|---:|---|
+| Control chars / `\ufffd` / mojibake / combining bursts | `0` | `2` `\ufffd` matches (Nov 16, Nov 22) explained terminal/VM encoding |
+| Unexpected script switch (absent from session input) | `0` | `0` in prose; `3` in `Write` calls were intentional i18n/bidi unit tests |
+| Repetition loops (n-gram, repeated lines, triple words, 4+ char runs) | `0` | `10` hits were markdown tables/lists after stripping inline code |
+| Double-word stutters (`the the`, `is is`, etc.) | `0` | All `41` hits were heading→paragraph starts, proper nouns, or valid phrases |
+| Glued tokens, consonant runs, mid-word symbol/casing glitches | `0` | All hits were emails, LaTeX, camelCase identifiers, or brand names |
+| Truncations (`max_tokens`), unclosed fences, empty `end_turn` | `0` | `refusal`: `3` total (`2` pre-Nov 10, `1` Nov 23, `0` Dec 1–6) |
+| User prompts mentioning garbling, gibberish, loops, or truncation | `0` | All `20` matches referenced project code, slides, or pasted text |
+| Leaked harness/system tags (`<\|…\|>`, `<antml:…>`, `<system-reminder>`) | `1` | Nov 13: emitted a fabricated `<system-reminder>` background-task completion tag 1s after starting a background poll, acted on it prematurely, then immediately caught and reverted the local action |
+
+Self-correction patterns split cleanly between mid-sentence stumbles (flat/absent) and deliberate
+prior-claim reversal notices (driven by `CLAUDE.md`):
+
+- **Inline mid-sentence stumbles** (`... correction:`, `wait, no`, `scratch that`, `actually, no`):
+  `1` genuine instance across `15.69M` characters (a command-name slip immediately corrected
+  inline on Nov 26), with no trend over time.
+- **Explicit prior-claim `Correction:` / reversal notices:** Flat through Nov 22, then jumped
+  ~6–10× starting **2026-11-23**, the exact day `## Holding and changing positions` was added to
+  `~/.claude/CLAUDE.md` (instructing explicit `"I said X earlier; I now think Y because Z"`
+  reversals):
+
+| Period | Reversal / `Correction:` notices | Output chars | Rate / 1M chars |
+|---|---:|---:|---:|
+| Oct 13 – Nov 9 | 31 | 8.42M | `3.68` |
+| Nov 10 – Nov 22 | 7 | 3.62M | `1.93` |
+| Nov 23 – Nov 30 | 59 | 2.73M | `21.59` |
+| Dec 1 – Dec 6 | 13 | 0.92M | `14.18` |
+
 ### Qualitative session audit
 
 Eighteen transcripts were read end-to-end: paired early (Oct 14–Nov 3) vs. late (Nov 22–Dec 5)
@@ -201,9 +249,10 @@ reveals four distinct harness/config shifts across `v2.1.296`–`v2.1.337`:
      chars once `<pasted_content>` became default-on in code and added a privacy notice, while
      the GrowthBook-gated betas remained off.
 4. **`E` (Dec 1 `11:27 UTC` – Dec 6, `n = 3,865`):** The user added a `## Length` conciseness
-   section to `~/.claude/CLAUDE.md` (following position-holding rules on Nov 23 and scope/assumption
-   rules on Nov 27). Separately, `effort=xhigh` appeared on `133` interactive Opus messages in
-   Dec 1–6 (median thinking `300`, mean `1,152` vs `high` median `78`, mean `304`).
+   section to `~/.claude/CLAUDE.md` (following position-holding rules on Nov 23—which drove the
+   explicit reversal-notice step in Section 2—and scope/assumption rules on Nov 27). Separately,
+   `effort=xhigh` appeared on `133` interactive Opus messages in Dec 1–6 (median thinking `300`,
+   mean `1,152` vs `high` median `78`, mean `304`).
 
 ### Controlled deltas across regimes
 
