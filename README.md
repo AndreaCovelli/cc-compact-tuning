@@ -158,7 +158,8 @@ yours is elsewhere. The data directory is outside the repository: it holds your 
   in whole percent, so a single window's ratio is coarse; the pooled one is not.
 - **Replay.** Main-thread sessions and subagent threads since the switch to a 200K window
   (`2026-10-27`) are re-run at other triggers, each thread compacting on its own context. The
-  summary request is measured from cost-state minus transcript totals; subagents have no
+  summary request is measured from cost-state minus transcript totals (skipping sessions that also
+  compacted a same-model subagent); subagents have no
   cost-state of their own, so theirs is taken to cost what a main thread's does. Growth `g`
   excludes compaction boundaries (allowing non-compaction negative deltas such as
   microcompactions). After a simulated compaction a session restarts at its own post-compaction
@@ -175,8 +176,8 @@ yours is elsewhere. The data directory is outside the repository: it holds your 
   simulator clamps counterfactual context `cf ≥ min(c, SYSTEM)` and caps/shrinks cache writes to
   `cf` (or `cf - SYSTEM` on cold caches). The analytical optimum, on the main-thread medians, is
   `T* = R + sqrt(2 g (rf R + K0 / r))`. Bootstrap intervals over `replay` resample the fitted
-  weights and the sessions together (discrete nearest-rank percentiles, so `"never"` is not
-  interpolated). They do not cover the simulator's own error, which `replay` prints as the gap
+  weights and the parent sessions (each with its subagent threads) together (discrete nearest-rank
+  percentiles, so `"never"` is not interpolated). They do not cover the simulator's own error, which `replay` prints as the gap
   between the replay at `168K` and actual usage (`-1.4%` on Opus), nor extrapolation beyond observed
   compaction triggers: nearly all sessions ran at about `168K`, so triggers far from it are
   simulated, not observed.
@@ -304,8 +305,8 @@ them is a consistency check, not an independent confirmation:
 - **Subagent threads.** Opus: `19` auto compactions in `45` threads; the first request after one
   (`n = 18`) has `41.5K` context (`35.5K` written), growth mean `3.52K` (median `2.00K`) per
   request; `12` threads get their own shrunk value. Sonnet: `45` auto compactions in `102`
-  threads; `n = 45`, `51.6K` context (`45.5K` written), growth mean `5.21K` (median `2.54K`); each
-  thread compacted once, so none gets its own value. Fable ran no subagents. Their summary
+  threads; `n = 45`, `51.6K` context (`45.5K` written), growth mean `5.21K` (median `2.54K`); its
+  45 compactions show no between-thread variance, so every thread uses the median. Fable ran no subagents. Their summary
   request is the main-thread one.
 
 ### Optimum
@@ -326,9 +327,10 @@ and above cost `1.5%` or more; never compacting, `13%`. Sonnet's subagent thread
 | **Fable** (`52` own sessions, no subagents, `16` comps) | **150K–200K** (`≤1.2%`) | 168K (`201K`, analytic 235K) | +0.0% | +1.8% (API) / +0.9% (fit-log) |
 | **Sonnet** (`194` own sessions + `102` subagent threads, `37` + `45` comps) | **200K–never** (`≤1.0%`) | 290K (`323K`, analytic 215K) | +3.8% | +0.0% |
 
-- **Opus:** Resampling the fitted weights (`500` `fit-log` samples) and the `1114` threads together,
-  the grid best is `170K / 180K / 190K` at `10/50/90%`; `168K` costs `0.1 / 0.4 / 0.6%` over the
-  optimum, `200K` `0.0 / 0.2 / 0.5%` and `270K` `1.4 / 2.0 / 2.5%`. This excludes the simulator's
+- **Opus:** Resampling the fitted weights (`500` `fit-log` samples) and the `1075` parent sessions
+  (each with its subagent threads) together, the grid best is `170K / 180K / 190K` at `10/50/90%`;
+  `168K` costs `0.1 / 0.3 / 0.7%` over the optimum, `200K` `0.0 / 0.2 / 0.5%` and `270K`
+  `1.3 / 2.0 / 2.5%`. This excludes the simulator's
   `1.4%` error. Main threads alone are best at `190K` (`168K` `+0.3%`, `200K` `+0.2%`); subagent
   threads alone at `168K` (`200K` `+1.4%`, `270K` `+2.6%`), but they make `3%` of the requests.
   Across the 5 full weekly cohorts (`10-27` to `11-24`), the best trigger is `150K`, `180K`, `200K`,
@@ -347,8 +349,9 @@ and above cost `1.5%` or more; never compacting, `13%`. Sonnet's subagent thread
   of its requests and decide the answer: alone they are best never compacting (`200K` `+3.5%`,
   `270K` `+0.7%`): a compaction restarts them at `51.6K` and rewrites `45.5K` of it, and their
   context grows `5.21K` per request against `3.06K` on main threads. Main threads alone are best at `200K` (`270K` `+0.3%`), as before. The
-  best trigger is `250K / 290K / never` at `10/50/90%` of `500` draws (`168K` costs
-  `3.1 / 4.2 / 5.3%`, `200K` `0.7 / 1.3 / 1.9%`, `270K` `0.0 / 0.1 / 0.5%`), against a simulator
+  best trigger is `250K / 290K / never` at `10/50/90%` of `500` draws over its `213` parent
+  sessions (`168K` costs `2.6 / 4.2 / 5.7%`, `200K` `0.6 / 1.3 / 1.9%`, `270K`
+  `0.0 / 0.1 / 0.5%`), against a simulator
   error of `1.8%`. The weekly cohorts disagree (best `250K`, `190K`, `130K`, never and `220K`): the
   `11-17` one is dominated by two-request sessions that start at `~175K`, which the replay compacts
   at once below that context. Under API weights the grid best is `210K` (`270K` `+0.5%`).
