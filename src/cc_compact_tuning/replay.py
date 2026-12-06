@@ -1,8 +1,10 @@
-"""Measure what a compaction costs and replay the main-thread sessions of one model (Opus, Sonnet,
-Haiku or Fable) since the switch to a 200K window at other trigger points.
+"""Measure what a compaction costs and replay the threads of one model (Opus, Sonnet, Haiku or
+Fable) since the switch to a 200K window at other trigger points: main-thread sessions and subagent
+threads, each compacting on its own context.
 
 The summary request that writes a compaction is not in the transcript; the session's cost-state
-record counts it, so per-session cost-state minus transcript totals gives its tokens.
+record counts it, so per-session cost-state minus transcript totals gives its tokens. Subagents
+have no cost-state of their own, so their summary request is taken to cost what a main thread's does.
 
 After a simulated compaction a session restarts at its own post-compaction context and cache write
 (the first request after its real compactions), each session's median shrunk toward the median over
@@ -12,6 +14,11 @@ left is not modelled as growing with the trigger. It tracks the triggering turn'
 context compacted minus the request before it, correlation ~0.8), not the context before that turn
 (~-0.1), and compactions at a ~268K trigger before the switch left less (median 40.6K) than at
 ~169K after it (47.6K). The apparent within-session slope comes from a few large overshoots.
+Subagent threads get their own restart medians and growth, shrunk per thread the same way, or the
+main-thread ones when fewer than MIN_COMPACTIONS subagent compactions are followed by a request.
+Main threads write to the 1-hour cache and subagent threads to the 5-minute one, which they find
+cold after 5 minutes. The report prints one curve over all threads and the best trigger for each
+kind alone.
 
 Tokens are weighed either with per-model fitted weights from `fit-log` (when available in
 `FITTED_MODEL_W`, e.g. Fable) or at the model's API price ratios to Opus (Haiku costs 5x above a
@@ -27,8 +34,9 @@ session's previous request. The replay undoes real idle compactions like auto on
 idle threshold compacts after every idle gap (and session end) where the session was open: known
 where the context reached the smallest real idle compaction (it fired, or the session was closed),
 drawn elsewhere, with a fixed seed per session, at the open rate observed for gaps (followed by
-another request) and for session ends. A simulated idle compaction charges a summary request reading
-the context, and the next request restarts at the post-compaction context and write.
+another request) and for session ends. Subagent threads end with their task and never idle-compact.
+A simulated idle compaction charges a summary request reading the context, and the next request
+restarts at the post-compaction context and write.
 
 The replay at the trigger actually in use does not reproduce the real usage exactly; that gap is
 printed and bounds how finely triggers can be told apart. The bootstrap resamples the fitted weights
@@ -59,6 +67,7 @@ IDLE_WINDOW = (50 * 60, 60 * 60)  # a compaction this long after the previous re
 IDLE_OFF = np.inf
 IDLE_DEFAULT = 200e3  # Claude Code's default idle threshold
 IDLE_GRID = (*(100e3 + 10e3 * i for i in range(11)), IDLE_OFF)  # 100K is Claude Code's lowest
+CACHE_TTL = {False: 3600, True: 300}  # main threads write to the 1-hour cache, subagents to the 5-minute one
 
 FITTED_W = [1, 2.03, 2, 0.0369, 8.02]  # input, 5m write, 1h write, read, output (per Opus token, fit-log)
 FITTED_MODEL_W: dict[str, list[float]] = {
@@ -69,19 +78,33 @@ FITTED_FACTOR: dict[str, float] = {
 }  # fit-log: one factor on the model's API price ratios to Opus (Sonnet x1.38 = 0.69 Opus per token)
 
 
+def thread(x) -> str:
+    """Key of the thread a request or compaction belongs to: its session, or `session/agent` for a
+    subagent."""
+    return f"{x['session']}/{x['agent']}" if x.get("agent") else x["session"]
+
+
+def is_sub(key: str) -> bool:
+    """Whether a thread key is a subagent thread's."""
+    return "/" in key
+
+
 def sessions(S, model=OPUS, since=SWITCH):
+    """`model`'s threads since `since`: main-thread sessions and subagent threads (keyed by `thread`)
+    with their requests, the sidechain requests outside any subagent file, and each thread's auto
+    compactions."""
     main, side = collections.defaultdict(list), []
     for r in S["requests"].values():
         if r["t"] < since or r["model"] != model:
             continue
-        if r["side"]:
+        if r["side"] and not r.get("agent"):
             side.append(r)
         else:
-            main[r["session"]].append(r)
+            main[thread(r)].append(r)
     comps = collections.defaultdict(list)
     for c in S["compactions"].values():
-        if c["t"] >= since and c["trigger"] == "auto" and not c["agent"] and c["session"] in main:
-            comps[c["session"]].append(c)
+        if c["t"] >= since and c["trigger"] == "auto" and thread(c) in main:
+            comps[thread(c)].append(c)
     return (
         {k: sorted(v, key=lambda r: r["t"]) for k, v in main.items()},
         side,
@@ -89,21 +112,58 @@ def sessions(S, model=OPUS, since=SWITCH):
     )
 
 
+def restarts(main, comps, all_bts):
+    """Where `main`'s threads restart after a compaction (the first request after each one: its
+    context and write, overall medians and each thread's shrunk median) and how their context grows
+    per request outside compaction boundaries (`all_bts`: every compaction of each thread)."""
+    post, postw, g = [], [], []
+    by_post, by_postw = collections.defaultdict(list), collections.defaultdict(list)
+    for sid, rs in main.items():
+        for b in (c["t"] for c in comps.get(sid, [])):
+            nxt = next((r for r in rs if r["t"] > b), None)
+            if nxt and nxt["t"] - b < 3600:
+                post.append(ctx(nxt))
+                postw.append(nxt["cw5"] + nxt["cw1"])
+                by_post[sid].append(post[-1])
+                by_postw[sid].append(postw[-1])
+        sbts = all_bts.get(sid, ())
+        for a, b in itertools.pairwise(rs):
+            if any(a["t"] < bt < b["t"] for bt in sbts):
+                continue
+            ca, cb = ctx(a), ctx(b)
+            if ca > 40e3 and -200e3 < cb - ca < 200e3:
+                g.append(cb - ca)
+    if not post or not g:
+        return None
+    m = dict(
+        post=st.median(post), postw=st.median(postw), g=st.mean(g), g_med=st.median(g), ncomp_post=len(post)
+    )
+    m["post_s"], m["post_k"] = shrink(by_post, m["post"])
+    m["postw_s"], m["postw_k"] = shrink(by_postw, m["postw"])
+    return m
+
+
 def measure(S, model=OPUS):
-    """Summary request and post-compaction context of `model`'s sessions, or None when fewer than
-    MIN_COMPACTIONS compactions can be measured."""
-    main, side, comps = sessions(S, model)
+    """Summary request and post-compaction context of `model`'s threads, or None when fewer than
+    MIN_COMPACTIONS main-thread compactions can be measured. Subagent threads have no cost-state, so
+    the summary request is measured on main threads only; their restart point and growth (`sub`) are
+    measured on their own, or are the main-thread ones when they have fewer than MIN_COMPACTIONS
+    post-compaction points."""
+    threads, side, comps = sessions(S, model)
+    main = {k: v for k, v in threads.items() if not is_sub(k)}
+    sub = {k: v for k, v in threads.items() if is_sub(k)}
     allreq = collections.defaultdict(list)
     for r in S["requests"].values():
         if r["model"] == model:
             allreq[r["session"]].append(r)
-    all_main_bts = collections.defaultdict(list)
+    all_bts = collections.defaultdict(list)
     for c in S["compactions"].values():
-        if not c["agent"]:
-            all_main_bts[c["session"]].append(c["t"])
+        all_bts[thread(c)].append(c["t"])
     early = {c["session"] for c in S["compactions"].values() if c["t"] < SWITCH}
     rows = []
     for sid, cs in comps.items():
+        if is_sub(sid):
+            continue
         st_ = S["cost_states"].get(sid)
         mu = st_ and st_["modelUsage"].get(model)
         if not mu or sid in early:
@@ -138,32 +198,17 @@ def measure(S, model=OPUS):
         out=tot[3] / n,
         out_med=st.median(r[2][3] / r[0] for r in rows),
     )
-    # First main-thread request after each compaction: what is left, and what it writes.
-    post, postw, g = [], [], []
-    by_post, by_postw = collections.defaultdict(list), collections.defaultdict(list)
-    for sid, rs in main.items():
-        bts = [c["t"] for c in comps.get(sid, [])]
-        for b in bts:
-            nxt = next((r for r in rs if r["t"] > b), None)
-            if nxt and nxt["t"] - b < 3600:
-                post.append(ctx(nxt))
-                postw.append(nxt["cw5"] + nxt["cw1"])
-                by_post[sid].append(post[-1])
-                by_postw[sid].append(postw[-1])
-        sbts = all_main_bts.get(sid, ())
-        for a, b in itertools.pairwise(rs):
-            if any(a["t"] < bt < b["t"] for bt in sbts):
-                continue
-            ca, cb = ctx(a), ctx(b)
-            if ca > 40e3 and -200e3 < cb - ca < 200e3:
-                g.append(cb - ca)
-    if not post or not g:
+    rm = restarts(main, comps, all_bts)
+    if rm is None:
         return None
-    m |= dict(
-        post=st.median(post), postw=st.median(postw), g=st.mean(g), g_med=st.median(g), ncomp_post=len(post)
-    )
-    m["post_s"], m["post_k"] = shrink(by_post, m["post"])
-    m["postw_s"], m["postw_k"] = shrink(by_postw, m["postw"])
+    m |= rm
+    rs_ = restarts(sub, comps, all_bts)
+    if rs_ is None or rs_["ncomp_post"] < MIN_COMPACTIONS:
+        n_sub = rs_["ncomp_post"] if rs_ else 0
+        rs_ = {k: rm[k] for k in ("post", "postw", "g", "g_med")} | dict(
+            ncomp_post=n_sub, post_s={}, postw_s={}, fallback=True
+        )
+    m["sub"] = rs_
     return m
 
 
@@ -207,11 +252,14 @@ def is_idle(c, prev):
 
 def idle_open(main, comps, seed=0):
     """Whether each session was open (and the machine awake) through each idle gap and session end,
-    as {session: {request index: open}}, and the counts behind it. Known where the context after the
+    as {session: {request index: open}}, and the counts behind it. Subagent threads are left out:
+    they are never open. Known where the context after the
     request reached the smallest real idle compaction: open if one fired, closed if not. Elsewhere
     drawn at the open rate of the known gaps (or session ends), or open when none is known."""
     opps, idle_pre = {}, []
     for sid, rs in main.items():
+        if is_sub(sid):
+            continue  # a subagent ends with its task: it never sits idle
         ts = [r["t"] for r in rs]
         idle_t = []
         for c in comps.get(sid, []):
@@ -247,59 +295,67 @@ def simulate(main, comps, trigger, M, idle=IDLE_OFF, open_=None):
     """Replay each session with compaction at `trigger` instead of where it happened, and idle
     compaction at `idle` after the gaps where `open_` has the session open. After a compaction the
     context restarts at the session's own (shrunk) post-compaction context and write when measured,
-    else at the medians over all sessions."""
+    else at the medians over all sessions. Subagent threads take theirs from `M["sub"]`, write to the
+    5-minute cache and find it cold after 5 minutes. Requests are (input, write, read, output,
+    5-minute write) and compactions (context read, 5-minute write)."""
     reqs, done = [], []
     for sid, rs in main.items():
+        five = is_sub(sid)
+        grp = M.get("sub", M) if five else M
+        g, ttl = grp["g"], CACHE_TTL[five]
         bts = [c["t"] for c in comps.get(sid, [])]
         so = (open_ or {}).get(sid, {})
-        post = M["post_s"].get(sid, M["post"])
-        postw = min(M["postw_s"].get(sid, M["postw"]), post)
+        post = grp["post_s"].get(sid, grp["post"])
+        postw = min(grp["postw_s"].get(sid, grp["postw"]), post)
         off, prev, prevcf, idled = 0.0, None, None, False
         for i, r in enumerate(rs):
             c = ctx(r)
             cw = r["cw5"] + r["cw1"]
             if prev is not None and any(prev["t"] < b < r["t"] for b in bts):
-                off = prevcf + M["g"] - c  # the real compaction does not happen here
-                cw = min(cw, M["g"])
+                off = prevcf + g - c  # the real compaction does not happen here
+                cw = min(cw, g)
             cf = max(c + off, min(c, SYSTEM))
             if idled:  # compacted while idle: restart where a compaction leaves the session
                 off = post - c
                 cf, cw = post, postw
             elif cf > trigger:
-                done.append(cf - M["g"])
+                done.append((cf - g, five))
                 off = post - c
                 cf, cw = post, postw
-            if not idled and prev is not None and r["t"] - prev["t"] > 3600 and cw > 20e3:
+            if not idled and prev is not None and r["t"] - prev["t"] > ttl and cw > 20e3:
                 cw = max(cf - SYSTEM, 0.0)  # cold cache: rewrite all of it
             else:
                 cw = min(cw, max(cf - r["inp"], 0.0))
-            reqs.append((r["inp"], cw, max(cf - cw - r["inp"], 0.0), r["out"], r["t"]))
+            reqs.append((r["inp"], cw, max(cf - cw - r["inp"], 0.0), r["out"], five))
             idled = bool(so.get(i)) and cf + r["out"] >= idle
             if idled:
-                done.append(cf + r["out"])
+                done.append((cf + r["out"], five))
             prev, prevcf = r, cf
     return reqs, done
 
 
 def ratios(model, prompt):
-    """Per-request [input, write, read, output] price ratios to Opus for prompts of `prompt`
-    tokens. Main-thread writes are 1h writes, whatever the model."""
-    lo, hi = (np.array(price_ratio(model, p))[[0, 2, 3, 4]] for p in (0, np.inf))
+    """Per-request [input, 5m write, 1h write, read, output] price ratios to Opus for prompts of
+    `prompt` tokens."""
+    lo, hi = (np.array(price_ratio(model, p)) for p in (0, np.inf))
     return np.where((prompt > LONG_PROMPT.get(model, (np.inf,))[0])[:, None], hi, lo)
 
 
 def totals(reqs, done, M, model=OPUS):
-    """Opus-equivalent token totals [input, cache write, cache read, output] of `model`'s
-    requests, summary requests included."""
-    a = np.array([x[:4] for x in reqs], float).reshape(-1, 4)
-    s = np.array([(M["inp"], M["cw"], M["rf"] * p, M["out"]) for p in done], float).reshape(-1, 4)
+    """Opus-equivalent token totals [input, 5m write, 1h write, read, output] of `model`'s requests
+    (input, write, read, output, 5-minute write), summary requests (context read, 5-minute write)
+    included. Main threads write to the 1-hour cache, subagent threads to the 5-minute one."""
+    a = np.array([x[:5] for x in reqs], float).reshape(-1, 5)
+    s = np.array([(M["inp"], M["cw"], M["rf"] * p, M["out"], f) for p, f in done], float).reshape(-1, 5)
     a = np.vstack([a, s])
-    return (a * ratios(model, a[:, :3].sum(1))).sum(0)
+    five = a[:, 4:5]
+    t = np.hstack([a[:, :1], a[:, 1:2] * five, a[:, 1:2] * (1 - five), a[:, 2:4]])
+    return (t * ratios(model, a[:, :3].sum(1))).sum(0)
 
 
 def weigh(t, w):
-    win, cw5, cw1, cr, out = w
-    return t @ [win, cw1, cr, out]  # main-thread writes are 1h writes
+    """Usage units of totals `t` [input, 5m write, 1h write, read, output] at weights `w`."""
+    return t @ np.asarray(w, float)
 
 
 def optimum(M, w, model=OPUS, use_api_ratio=True, factor=1.0):
@@ -319,11 +375,11 @@ SHOWN += (300e3, 400e3, 1e12)
 
 
 def session_curves(main_, comps, M, model=OPUS, idles=(IDLE_OFF,), open_=None):
-    """Opus-equivalent token totals [input, cache write, cache read, output] of each session at every
-    idle threshold in `idles` and trigger in GRID, shape (sessions, len(idles), len(GRID), 4), or
-    (sessions, len(GRID), 4) for a single idle threshold. Sessions replay independently, so the
+    """Opus-equivalent token totals [input, 5m write, 1h write, read, output] of each thread at every
+    idle threshold in `idles` and trigger in GRID, shape (threads, len(idles), len(GRID), 5), or
+    (threads, len(GRID), 5) for a single idle threshold. Sessions replay independently, so the
     totals of any subset or resample of them just add up."""
-    A = np.empty((len(main_), len(idles), len(GRID), 4))
+    A = np.empty((len(main_), len(idles), len(GRID), 5))
     for i, (sid, rs) in enumerate(main_.items()):
         never_open = not any((open_ or {}).get(sid, {}).values())
         for k, idle in enumerate(idles):
@@ -409,16 +465,35 @@ def report(
             f" 10/90% {p[0] / 1e3:.1f}K / {p[1] / 1e3:.1f}K;"
             f" sessions without a measured compaction use the median"
         )
+    sm = M["sub"]
+    if sm.get("fallback"):
+        print(
+            f"subagent threads: {sm['ncomp_post']} post-compaction points (<{MIN_COMPACTIONS}),"
+            f" so they restart at the main-thread medians"
+        )
+    else:
+        print(
+            f"subagent threads, first request after compaction (n={sm['ncomp_post']}):"
+            f" context {sm['post'] / 1e3:.1f}K, writes {sm['postw'] / 1e3:.1f}K;"
+            f" growth per request mean {sm['g'] / 1e3:.2f}K median {sm['g_med'] / 1e3:.2f}K;"
+            f" {len(sm['post_s'])} threads with their own (shrunk) value"
+        )
     use_model_w = fitted is None and model in FITTED_MODEL_W
     factor = FITTED_FACTOR.get(model, 1.0) if fitted is None and not use_model_w else 1.0
     fitted_w = list(FITTED_MODEL_W[model] if use_model_w else (FITTED_W if fitted is None else fitted))
 
     main_, side, comps = sessions(S, source)
     open_, io = idle_open(main_, comps)
+    subs = [k for k in main_ if is_sub(k)]
+
+    def count(keys):
+        return sum(len(main_[k]) for k in keys), sum(len(comps.get(k, [])) for k in keys)
+
+    (nm, cm), (ns, cs_) = count([k for k in main_ if not is_sub(k)]), count(subs)
     print(
-        f"\nmain-thread {src} requests {sum(map(len, main_.values()))} in"
-        f" {len(main_)} sessions, {sum(map(len, comps.values()))} auto compactions ({io['n_idle']} idle);"
-        f" subagent requests {len(side)} (left out: the same in every scenario)"
+        f"\nmain-thread {src} requests {nm} in {len(main_) - len(subs)} sessions, {cm} auto compactions"
+        f" ({io['n_idle']} idle); subagent requests {ns} in {len(subs)} threads, {cs_} auto compactions"
+        + (f"; {len(side)} sidechain requests outside subagent files left out" if side else "")
     )
     (gf, gk), (ef, ek) = io["n"]["gap"], io["n"]["end"]
     known = f"from {label(io['cmin'])} context" if io["n_idle"] else "none known: assumed open"
@@ -441,8 +516,10 @@ def report(
     elif use_model_w:
         print(f"fitted weights are per {name} token from fit-log (API comparison still uses {name} ratios)")
 
-    actual = [(r["inp"], r["cw5"] + r["cw1"], r["cr"], r["out"], r["t"]) for rs in main_.values() for r in rs]
-    c_pres = [c["pre"] for cs in comps.values() for c in cs]
+    actual = [
+        (r["inp"], r["cw5"] + r["cw1"], r["cr"], r["out"], is_sub(k)) for k, rs in main_.items() for r in rs
+    ]
+    c_pres = [(c["pre"], is_sub(k)) for k, cs in comps.items() for c in cs]
     idles = sorted({*IDLE_GRID, idle})
     ki = idles.index(idle)
     A4_api = session_curves(main_, comps, M, model, idles, open_)
@@ -497,7 +574,7 @@ def report(
         i168, i200, i270 = (GRID.index(t) for t in (168e3, 200e3, 270e3))
         opt, pen, opt_idle, pen_idle = [], [], [], []
         for w_b in ws_boot:
-            tot = (np.bincount(rng.integers(0, n, n), minlength=n) @ flat).reshape(len(idles), len(GRID), 4)
+            tot = (np.bincount(rng.integers(0, n, n), minlength=n) @ flat).reshape(len(idles), len(GRID), 5)
             cost4 = weigh(tot, w_b)
             cost = cost4[ki]
             b = int(np.argmin(cost))
@@ -520,26 +597,35 @@ def report(
             f" {' / '.join(f'{x:.1f}%' for x in pct(pen_idle))}"
         )
 
-    # Stability: sessions grouped by the week they started.
-    print("\nby week the session started, fitted weights:")
+    def best_line(keys):
+        """Best trigger of the threads `keys` under the fitted weights, and a few triggers against it."""
+        keys = set(keys)
+        cost = {
+            t: weigh(v, fitted_w)
+            for t, v in curve(A_fit[[i for i, k in enumerate(main_) if k in keys]]).items()
+        }
+        best = min(cost, key=cost.get)
+        return f"best {label(best)}; " + "  ".join(
+            f"{label(t)} {100 * (cost[t] / cost[best] - 1):+.1f}%"
+            for t in (130e3, 150e3, 168e3, 200e3, 270e3)
+        )
+
+    # Main threads and subagent threads apart: one setting per model covers both.
+    print("\nby thread kind, fitted weights:")
+    for kind, keys in (("main", [k for k in main_ if not is_sub(k)]), ("subagent", subs)):
+        if keys:
+            print(f"   {kind} ({len(keys)} threads): {best_line(keys)}")
+
+    # Stability: threads grouped by the week they started.
+    print("\nby week the thread started, fitted weights:")
     max_t = max((rs[0]["t"] for rs in main_.values()), default=SWITCH)
     k = 0
     while SWITCH + k * WEEK <= max_t:
         a, b = SWITCH + k * WEEK, SWITCH + (k + 1) * WEEK
         k += 1
-        sub = {s: rs for s, rs in main_.items() if a <= rs[0]["t"] < b}
-        if not sub:
-            continue
-        C_sub = curve(A_fit[[i for i, s_ in enumerate(main_) if s_ in sub]])
-        cost = {t: weigh(v, fitted_w) for t, v in C_sub.items()}
-        best = min(cost, key=cost.get)
-        print(
-            f"   {dt.datetime.fromtimestamp(a):%m-%d} ({len(sub)} sessions): best {label(best)}; "
-            + "  ".join(
-                f"{label(t)} {100 * (cost[t] / cost[best] - 1):+.1f}%"
-                for t in (130e3, 150e3, 168e3, 200e3, 270e3)
-            )
-        )
+        week = [s for s, rs in main_.items() if a <= rs[0]["t"] < b]
+        if week:
+            print(f"   {dt.datetime.fromtimestamp(a):%m-%d} ({len(week)} threads): {best_line(week)}")
 
     # Idle threshold: every threshold in IDLE_GRID against the triggers, relative to the joint best.
     cols = (150e3, 168e3, 180e3, 200e3, 220e3)

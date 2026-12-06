@@ -46,12 +46,12 @@ HAIKU, FABLE = "claude-haiku-5-5", "claude-fable-5-2"
 def test_haiku_prompts_above_100k_cost_five_times_as_much():
     small = replay.totals([(0, 0, 90e3, 0, 0)], [], M, HAIKU)
     big = replay.totals([(0, 0, 110e3, 0, 0)], [], M, HAIKU)
-    assert small[2] == pytest.approx(90e3 * 0.05) and big[2] == pytest.approx(110e3 * 0.25)
+    assert small[3] == pytest.approx(90e3 * 0.05) and big[3] == pytest.approx(110e3 * 0.25)
 
 
 def test_summary_requests_are_priced_by_the_context_they_read():
-    t = replay.totals([], [150e3], M, HAIKU)  # reads 145.5K: the long rate
-    assert t == pytest.approx([M["inp"] * 0.125, M["cw"] * 0.125, 0.97 * 150e3 * 0.25, M["out"] * 0.125])
+    t = replay.totals([], [(150e3, False)], M, HAIKU)  # reads 145.5K: the long rate
+    assert t == pytest.approx([M["inp"] * 0.125, 0, M["cw"] * 0.125, 0.97 * 150e3 * 0.25, M["out"] * 0.125])
 
 
 def test_fable_compacts_later_than_opus_as_its_reads_are_relatively_cheaper():
@@ -167,7 +167,7 @@ def test_weekly_loop_covers_more_than_three_weeks(monkeypatch, tmp_path, capsys)
     S["requests"]["late-1"] = request(t_late + 60, cr=52e3, cw1=2e3, out=500) | dict(session="late")
     replay.report(S, tmp_path, fitted=[1, 1.25, 2, 0.03, 5], model=replay.OPUS)
     out = capsys.readouterr().out
-    assert out.count("sessions): best") >= 2
+    assert out.count("threads): best") >= 2
 
 
 def test_shrink_pulls_sessions_with_few_compactions_toward_the_center():
@@ -244,7 +244,7 @@ def test_session_totals_add_up_to_the_whole_replay():
         "t": [request(7200 + 60.0 * i, cr=20e3 + 2e3 * i, cw1=2e3) for i in range(80)]
     }
     A = replay.session_curves(main_, {}, M)
-    assert A.shape == (2, len(replay.GRID), 4)
+    assert A.shape == (2, len(replay.GRID), 5)
     for j, t in enumerate(replay.GRID):
         assert A.sum(0)[j] == pytest.approx(replay.totals(*replay.simulate(main_, {}, t, M), M))
 
@@ -284,7 +284,7 @@ def test_an_open_session_compacts_while_idle_instead_of_rewriting_the_cold_cache
     cold, done = replay.simulate(s, {}, 1e12, M, idle=100e3, open_={"s": {10: False}})
     assert done == [] and cold[11][1] == pytest.approx(152e3 - replay.SYSTEM)
     warm, done = replay.simulate(s, {}, 1e12, M, idle=100e3, open_={"s": {10: True}})
-    assert done == [152e3 + 500]  # the summary reads the context the idle session was left with
+    assert done == [(152e3 + 500, False)]  # the summary reads the context the idle session was left with
     assert (warm[11][1], warm[11][1] + warm[11][2]) == (M["postw"], M["post"])
     below, done = replay.simulate(s, {}, 1e12, M, idle=160e3, open_={"s": {10: True}})
     assert done == [] and below == cold
@@ -293,7 +293,7 @@ def test_an_open_session_compacts_while_idle_instead_of_rewriting_the_cold_cache
 def test_an_idle_compaction_at_a_session_end_only_costs_its_summary():
     s = {"s": idle_session()["s"][:11]}
     reqs, done = replay.simulate(s, {}, 1e12, M, idle=100e3, open_={"s": {10: True}})
-    assert done == [152e3 + 500] and reqs == replay.simulate(s, {}, 1e12, M)[0]
+    assert done == [(152e3 + 500, False)] and reqs == replay.simulate(s, {}, 1e12, M)[0]
 
 
 def test_open_state_is_known_from_real_idle_compactions_and_drawn_below_them():
@@ -321,7 +321,7 @@ def test_session_curves_sweep_idle_thresholds():
     open_ = {"s": {10: True, 11: True}, "t": {0: False}}
     idles = (120e3, 160e3, replay.IDLE_OFF)
     A = replay.session_curves(main_, {}, M, idles=idles, open_=open_)
-    assert A.shape == (2, 3, len(replay.GRID), 4)
+    assert A.shape == (2, 3, len(replay.GRID), 5)
     assert (A[1, 0] == A[1, 2]).all() and not (A[0, 0] == A[0, 2]).all()
     for k, idle in enumerate(idles):
         assert A[:, k].sum(0)[-1] == pytest.approx(
@@ -336,3 +336,77 @@ def test_report_sweeps_the_idle_threshold(monkeypatch, tmp_path, capsys):
     assert "idle compaction at 130K: sessions open through idle gaps" in out
     assert re.search(r"idle threshold, fitted weights: best \w+ with a \w+ trigger", out)
     assert re.search(r"^ +off +[+-]", out, re.M) and re.search(r"^ +130K +[+-]", out, re.M)
+
+
+def subagent_store(model=replay.OPUS, n_sub=3):
+    """`compacting_store` plus `n_sub` subagent threads of session s0 that grow to 150K, compact and
+    restart at 30K with a 20K write."""
+    S = compacting_store(model)
+    for k in range(n_sub):
+        aid, t0 = f"a{k}", replay.SWITCH + 600 * k
+        rs = [request(t0 + 10 * i, model, cr=50e3 + 2e3 * i, cw5=2e3, out=500) for i in range(51)]
+        rs.append(request(t0 + 10 * 51, model, cr=10e3, cw5=20e3, out=500))
+        for i, r in enumerate(rs):
+            S["requests"][f"{aid}-{i}"] = r | dict(session="s0", agent=aid, side=True)
+        c = dict(t=t0 + 10 * 50 + 5, session="s0", agent=aid, trigger="auto", pre=152e3)
+        S["compactions"][aid] = c
+        mu = S["cost_states"]["s0"]["modelUsage"][model]  # the session's cost-state counts its subagents
+        mu["cacheCreationInputTokens"] += sum(r["cw5"] for r in rs)
+        mu["cacheReadInputTokens"] += sum(r["cr"] for r in rs)
+        mu["outputTokens"] += sum(r["out"] for r in rs)
+    return S
+
+
+def test_sessions_key_subagent_threads_by_session_and_agent():
+    main_, side, comps = replay.sessions(subagent_store(n_sub=2))
+    assert set(main_) == {"s0", "s1", "s2", "s0/a0", "s0/a1"} and side == []
+    assert len(main_["s0"]) == len(main_["s0/a0"]) == 52 and [c["agent"] for c in comps["s0/a1"]] == ["a1"]
+    assert replay.is_sub("s0/a0") and not replay.is_sub("s0")
+
+
+def test_subagent_writes_are_priced_as_5_minute_writes():
+    t = replay.totals([(0, 1e3, 0, 0, False), (0, 3e3, 0, 0, True)], [(0, True)], M)
+    assert t[1] == pytest.approx(3e3 + M["cw"]) and t[2] == pytest.approx(1e3)
+
+
+def test_a_subagent_cache_goes_cold_after_5_minutes():
+    rs = [request(0, cr=50e3, cw1=2e3), request(400, cr=30e3, cw1=22e3)]
+    for key, cold in (("s", False), ("s/a", True)):
+        reqs, _ = replay.simulate({key: rs}, {}, 1e12, M)
+        assert reqs[1][1] == pytest.approx(52e3 - replay.SYSTEM if cold else 22e3) and reqs[1][4] == cold
+
+
+def test_subagent_threads_restart_at_their_own_medians_when_measured(monkeypatch):
+    monkeypatch.setattr(replay, "MIN_COMPACTIONS", 3)
+    m = replay.measure(subagent_store(), replay.OPUS)
+    assert m["n"] == 3 and m["post"] == 45e3  # the summary request is measured on main threads only
+    assert m["sub"]["post"] == 30e3 and m["sub"]["postw"] == 20e3 and "fallback" not in m["sub"]
+    reqs, done = replay.simulate(
+        {"s0/a0": [request(10 * i, cr=50e3 + 2e3 * i, cw5=2e3) for i in range(51)]}, {}, 100e3, m
+    )
+    assert done and all(five for _, five in done)
+    assert (30e3, 20e3) in {(r[1] + r[2], r[1]) for r in reqs}
+
+
+def test_subagent_threads_fall_back_to_main_thread_medians_with_few_compactions(monkeypatch):
+    monkeypatch.setattr(replay, "MIN_COMPACTIONS", 3)
+    m = replay.measure(subagent_store(n_sub=2), replay.OPUS)
+    sub = m["sub"]
+    assert sub["fallback"] and sub["ncomp_post"] == 2 and sub["post_s"] == {}
+    assert (sub["post"], sub["postw"], sub["g"]) == (m["post"], m["postw"], m["g"])
+
+
+def test_subagent_threads_never_compact_while_idle():
+    open_, io = replay.idle_open({"s/a": idle_session()["s"]}, {})
+    assert open_ == {} and io["unknown"] == 0
+
+
+def test_report_splits_the_best_trigger_by_thread_kind(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(replay, "MIN_COMPACTIONS", 3)
+    replay.report(subagent_store(), tmp_path, fitted=list(replay.API_W))
+    out = capsys.readouterr().out
+    assert "subagent threads, first request after compaction (n=3)" in out
+    assert "requests 156 in 3 sessions, 3 auto compactions" in out
+    assert "in 3 threads, 3 auto compactions" in out
+    assert re.search(r"^ +main \(3 threads\): best \w+", out, re.M)
+    assert re.search(r"^ +subagent \(3 threads\): best \w+", out, re.M)
