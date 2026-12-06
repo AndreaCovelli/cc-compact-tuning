@@ -40,7 +40,8 @@ restarts at the post-compaction context and write.
 
 The replay at the trigger actually in use does not reproduce the real usage exactly; that gap is
 printed and bounds how finely triggers can be told apart. The bootstrap resamples the fitted weights
-and the sessions together; it does not cover that gap or extrapolation beyond observed triggers.
+and the parent sessions (each with its subagent threads) together; it does not cover that gap or
+extrapolation beyond observed triggers.
 """
 
 import bisect
@@ -119,9 +120,10 @@ def restarts(main, comps, all_bts):
     post, postw, g = [], [], []
     by_post, by_postw = collections.defaultdict(list), collections.defaultdict(list)
     for sid, rs in main.items():
+        ttl = CACHE_TTL[is_sub(sid)]
         for b in (c["t"] for c in comps.get(sid, [])):
             nxt = next((r for r in rs if r["t"] > b), None)
-            if nxt and nxt["t"] - b < 3600:
+            if nxt and nxt["t"] - b < ttl:
                 post.append(ctx(nxt))
                 postw.append(nxt["cw5"] + nxt["cw1"])
                 by_post[sid].append(post[-1])
@@ -146,9 +148,9 @@ def restarts(main, comps, all_bts):
 def measure(S, model=OPUS):
     """Summary request and post-compaction context of `model`'s threads, or None when fewer than
     MIN_COMPACTIONS main-thread compactions can be measured. Subagent threads have no cost-state, so
-    the summary request is measured on main threads only; their restart point and growth (`sub`) are
-    measured on their own, or are the main-thread ones when they have fewer than MIN_COMPACTIONS
-    post-compaction points."""
+    the summary request is measured on main threads only (skipping sessions that also compacted a
+    subagent of the same model); their restart point and growth (`sub`) are measured on their own,
+    or are the main-thread ones when they have fewer than MIN_COMPACTIONS post-compaction points."""
     threads, side, comps = sessions(S, model)
     main = {k: v for k, v in threads.items() if not is_sub(k)}
     sub = {k: v for k, v in threads.items() if is_sub(k)}
@@ -160,13 +162,15 @@ def measure(S, model=OPUS):
     for c in S["compactions"].values():
         all_bts[thread(c)].append(c["t"])
     early = {c["session"] for c in S["compactions"].values() if c["t"] < SWITCH}
+    # A session's cost-state also includes its same-model subagent summary requests.
+    sub_comp = {c["session"] for c in S["compactions"].values() if c.get("agent") and thread(c) in sub}
     rows = []
     for sid, cs in comps.items():
         if is_sub(sid):
             continue
         st_ = S["cost_states"].get(sid)
         mu = st_ and st_["modelUsage"].get(model)
-        if not mu or sid in early:
+        if not mu or sid in early or sid in sub_comp:
             continue
         rs = allreq[sid]
         tr = [
@@ -345,7 +349,7 @@ def totals(reqs, done, M, model=OPUS):
     """Opus-equivalent token totals [input, 5m write, 1h write, read, output] of `model`'s requests
     (input, write, read, output, 5-minute write), summary requests (context read, 5-minute write)
     included. Main threads write to the 1-hour cache, subagent threads to the 5-minute one."""
-    a = np.array([x[:5] for x in reqs], float).reshape(-1, 5)
+    a = np.array(reqs, float).reshape(-1, 5)
     s = np.array([(M["inp"], M["cw"], M["rf"] * p, M["out"], f) for p, f in done], float).reshape(-1, 5)
     a = np.vstack([a, s])
     five = a[:, 4:5]
@@ -484,14 +488,15 @@ def report(
 
     main_, side, comps = sessions(S, source)
     open_, io = idle_open(main_, comps)
+    mains = [k for k in main_ if not is_sub(k)]
     subs = [k for k in main_ if is_sub(k)]
 
     def count(keys):
         return sum(len(main_[k]) for k in keys), sum(len(comps.get(k, [])) for k in keys)
 
-    (nm, cm), (ns, cs_) = count([k for k in main_ if not is_sub(k)]), count(subs)
+    (nm, cm), (ns, cs_) = count(mains), count(subs)
     print(
-        f"\nmain-thread {src} requests {nm} in {len(main_) - len(subs)} sessions, {cm} auto compactions"
+        f"\nmain-thread {src} requests {nm} in {len(mains)} sessions, {cm} auto compactions"
         f" ({io['n_idle']} idle); subagent requests {ns} in {len(subs)} threads, {cs_} auto compactions"
         + (f"; {len(side)} sidechain requests outside subagent files left out" if side else "")
     )
@@ -564,17 +569,25 @@ def report(
                 f" {100 * (cost[t] / cost[best] - 1):+5.1f}% vs best ({label(best)})"
             )
 
-    # Weight and session uncertainty: each bootstrap sample of the fit with its own resample of sessions.
+    # Weight and session uncertainty: each bootstrap sample of the fit with its own resample of
+    # parent sessions (each session drawn together with its subagent threads).
     boot = _boot_weights(data_dir, model, use_model_w) if fitted is None else None
     if boot is not None:
         ws_boot, boot_api = boot
         A_b = A4_api if boot_api and use_model_w else A4_fit
-        flat, n = A_b.reshape(len(A_b), -1), len(A_b)
+        flat = A_b.reshape(len(A_b), -1)
+        by_sess: dict[str, list[int]] = collections.defaultdict(list)
+        for i, k in enumerate(main_):
+            by_sess[k.partition("/")[0]].append(i)
+        sess_flat = np.array([flat[ix].sum(0) for ix in by_sess.values()])
+        n = len(sess_flat)
         rng = np.random.default_rng(0)
         i168, i200, i270 = (GRID.index(t) for t in (168e3, 200e3, 270e3))
         opt, pen, opt_idle, pen_idle = [], [], [], []
         for w_b in ws_boot:
-            tot = (np.bincount(rng.integers(0, n, n), minlength=n) @ flat).reshape(len(idles), len(GRID), 5)
+            tot = (np.bincount(rng.integers(0, n, n), minlength=n) @ sess_flat).reshape(
+                len(idles), len(GRID), 5
+            )
             cost4 = weigh(tot, w_b)
             cost = cost4[ki]
             b = int(np.argmin(cost))
@@ -612,7 +625,7 @@ def report(
 
     # Main threads and subagent threads apart: one setting per model covers both.
     print("\nby thread kind, fitted weights:")
-    for kind, keys in (("main", [k for k in main_ if not is_sub(k)]), ("subagent", subs)):
+    for kind, keys in (("main", mains), ("subagent", subs)):
         if keys:
             print(f"   {kind} ({len(keys)} threads): {best_line(keys)}")
 

@@ -167,7 +167,7 @@ def test_weekly_loop_covers_more_than_three_weeks(monkeypatch, tmp_path, capsys)
     S["requests"]["late-1"] = request(t_late + 60, cr=52e3, cw1=2e3, out=500) | dict(session="late")
     replay.report(S, tmp_path, fitted=[1, 1.25, 2, 0.03, 5], model=replay.OPUS)
     out = capsys.readouterr().out
-    assert out.count("threads): best") >= 2
+    assert len(re.findall(r"^ +\d\d-\d\d \(\d+ threads\): best", out, re.M)) >= 2
 
 
 def test_shrink_pulls_sessions_with_few_compactions_toward_the_center():
@@ -338,8 +338,8 @@ def test_report_sweeps_the_idle_threshold(monkeypatch, tmp_path, capsys):
     assert re.search(r"^ +off +[+-]", out, re.M) and re.search(r"^ +130K +[+-]", out, re.M)
 
 
-def subagent_store(model=replay.OPUS, n_sub=3):
-    """`compacting_store` plus `n_sub` subagent threads of session s0 that grow to 150K, compact and
+def subagent_store(model=replay.OPUS, n_sub=3, parent="s_sub"):
+    """`compacting_store` plus `n_sub` subagent threads of `parent` that grow to 150K, compact and
     restart at 30K with a 20K write."""
     S = compacting_store(model)
     for k in range(n_sub):
@@ -347,21 +347,19 @@ def subagent_store(model=replay.OPUS, n_sub=3):
         rs = [request(t0 + 10 * i, model, cr=50e3 + 2e3 * i, cw5=2e3, out=500) for i in range(51)]
         rs.append(request(t0 + 10 * 51, model, cr=10e3, cw5=20e3, out=500))
         for i, r in enumerate(rs):
-            S["requests"][f"{aid}-{i}"] = r | dict(session="s0", agent=aid, side=True)
-        c = dict(t=t0 + 10 * 50 + 5, session="s0", agent=aid, trigger="auto", pre=152e3)
+            S["requests"][f"{aid}-{i}"] = r | dict(session=parent, agent=aid, side=True)
+        c = dict(t=t0 + 10 * 50 + 5, session=parent, agent=aid, trigger="auto", pre=152e3)
         S["compactions"][aid] = c
-        mu = S["cost_states"]["s0"]["modelUsage"][model]  # the session's cost-state counts its subagents
-        mu["cacheCreationInputTokens"] += sum(r["cw5"] for r in rs)
-        mu["cacheReadInputTokens"] += sum(r["cr"] for r in rs)
-        mu["outputTokens"] += sum(r["out"] for r in rs)
     return S
 
 
 def test_sessions_key_subagent_threads_by_session_and_agent():
     main_, side, comps = replay.sessions(subagent_store(n_sub=2))
-    assert set(main_) == {"s0", "s1", "s2", "s0/a0", "s0/a1"} and side == []
-    assert len(main_["s0"]) == len(main_["s0/a0"]) == 52 and [c["agent"] for c in comps["s0/a1"]] == ["a1"]
-    assert replay.is_sub("s0/a0") and not replay.is_sub("s0")
+    assert set(main_) == {"s0", "s1", "s2", "s_sub/a0", "s_sub/a1"} and side == []
+    assert len(main_["s0"]) == len(main_["s_sub/a0"]) == 52 and [c["agent"] for c in comps["s_sub/a1"]] == [
+        "a1"
+    ]
+    assert replay.is_sub("s_sub/a0") and not replay.is_sub("s0")
 
 
 def test_subagent_writes_are_priced_as_5_minute_writes():
@@ -410,3 +408,77 @@ def test_report_splits_the_best_trigger_by_thread_kind(monkeypatch, tmp_path, ca
     assert "in 3 threads, 3 auto compactions" in out
     assert re.search(r"^ +main \(3 threads\): best \w+", out, re.M)
     assert re.search(r"^ +subagent \(3 threads\): best \w+", out, re.M)
+
+
+def test_restarts_uses_cache_ttl_per_thread_kind():
+    def thread_reqs(gap):
+        return [
+            request(0, cr=50e3, cw1=2e3),
+            request(60, cr=52e3, cw1=2e3),
+            request(100 + gap, cr=10e3, cw1=20e3),
+        ]
+
+    comps = {"s": [dict(t=100)], "s/a": [dict(t=100)], "s/b": [dict(t=100)]}
+    bts = {k: [100] for k in comps}
+    # A 400s gap is warm for a main thread (1h cache) but cold for a subagent (5m cache).
+    assert replay.restarts({"s": thread_reqs(400)}, comps, bts)["ncomp_post"] == 1
+    assert replay.restarts({"s/a": thread_reqs(400)}, comps, bts) is None
+    assert replay.restarts({"s/b": thread_reqs(250)}, comps, bts)["ncomp_post"] == 1
+
+
+def test_measure_skips_sessions_with_same_model_subagent_compactions(monkeypatch):
+    monkeypatch.setattr(replay, "MIN_COMPACTIONS", 3)
+    S = compacting_store(replay.OPUS, n=4)
+    # Attach a same-model subagent compaction to s0 and pollute s0's cost-state with its summary.
+    t0 = replay.SWITCH + 600
+    sub0_rs = [
+        request(t0, cr=148e3, cw5=2e3),
+        request(t0 + 5, cr=150e3, cw5=2e3),
+        request(t0 + 20, cr=10e3, cw5=20e3),
+    ]
+    for i, r in enumerate(sub0_rs):
+        S["requests"][f"sub0-{i}"] = r | dict(session="s0", agent="a0", side=True)
+    S["compactions"]["sub0"] = dict(t=t0 + 10, session="s0", agent="a0", trigger="auto", pre=152e3)
+    mu = S["cost_states"]["s0"]["modelUsage"][replay.OPUS]
+    mu["inputTokens"] += sum(r["inp"] for r in sub0_rs) + 50_000
+    mu["cacheCreationInputTokens"] += sum(r["cw5"] for r in sub0_rs)
+    mu["cacheReadInputTokens"] += sum(r["cr"] for r in sub0_rs) + 10_000
+    mu["outputTokens"] += sum(r["out"] for r in sub0_rs) + 50_000
+    # A different-model subagent compaction on s1 does not affect Opus's modelUsage, so s1 stays.
+    for i, r in enumerate(
+        [request(t0, FABLE, cr=150e3, cw5=2e3), request(t0 + 20, FABLE, cr=10e3, cw5=20e3)]
+    ):
+        S["requests"][f"sub1-{i}"] = r | dict(session="s1", agent="a1", side=True)
+    S["compactions"]["sub1"] = dict(t=t0 + 10, session="s1", agent="a1", trigger="auto", pre=152e3)
+
+    m = replay.measure(S, replay.OPUS)
+    assert m["sessions"] == 3 and m["n"] == 3
+    assert m["inp"] == pytest.approx(3500) and m["out"] == pytest.approx(6000)
+    assert m["ncomp_post"] == 4 and m["sub"]["ncomp_post"] == 1
+
+
+def test_report_bootstrap_clusters_subagent_threads_with_parent_session(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(replay, "MIN_COMPACTIONS", 1)
+    S = compacting_store(replay.OPUS, n=1)
+    # Add a long subagent thread to s0 whose preferred trigger differs from s0's main thread.
+    t0 = replay.SWITCH + 100
+    mu = S["cost_states"]["s0"]["modelUsage"][replay.OPUS]
+    for i in range(150):
+        r = request(t0 + 10 * i, cr=50e3 + 2e3 * i, cw5=2e3, out=500)
+        S["requests"][f"sub-{i}"] = r | dict(session="s0", agent="a0", side=True)
+        mu["inputTokens"] += r["inp"]
+        mu["cacheCreationInputTokens"] += r["cw5"]
+        mu["cacheReadInputTokens"] += r["cr"]
+        mu["outputTokens"] += r["out"]
+    np.savez(
+        tmp_path / "bootstrap_log.npz",
+        opus_w=np.tile([2.0, 0.036, 7.0], (20, 1)),
+        fable_w=np.empty((0, 3)),
+    )
+    replay.report(S, tmp_path, model=replay.OPUS)
+    out = capsys.readouterr().out
+    # Main and subagent threads prefer different triggers, yet all 20 draws share one parent session.
+    kinds = dict(re.findall(r"^ +(main|subagent) \(\d+ threads\): best (\w+)", out, re.M))
+    assert kinds["main"] != kinds["subagent"]
+    m = re.search(r"optimum trigger 10/50/90% = (\w+) / (\w+) / (\w+)", out)
+    assert m and len(set(m.groups())) == 1
