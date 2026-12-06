@@ -156,18 +156,24 @@ yours is elsewhere. The data directory is outside the repository: it holds your 
   The ratio is pooled 5h rise over pooled 7d rise, bootstrapped by 7d account. Attribution and jump
   checks are not applied, since external usage counts toward both limits. The 7d value is logged
   in whole percent, so a single window's ratio is coarse; the pooled one is not.
-- **Replay.** Main-thread sessions since the switch to a 200K window (`2026-10-27`) are re-run
-  at other triggers. The summary request is measured from cost-state minus transcript totals;
-  growth `g` excludes compaction boundaries (allowing non-compaction negative deltas such as
+- **Replay.** Main-thread sessions and subagent threads since the switch to a 200K window
+  (`2026-10-27`) are re-run at other triggers, each thread compacting on its own context. The
+  summary request is measured from cost-state minus transcript totals; subagents have no
+  cost-state of their own, so theirs is taken to cost what a main thread's does. Growth `g`
+  excludes compaction boundaries (allowing non-compaction negative deltas such as
   microcompactions). After a simulated compaction a session restarts at its own post-compaction
   context and cache write (medians of the first request after its real compactions), shrunk toward
   the all-session medians by `k = within / between`-session variance, so a session with one
   compaction is not taken at face value; sessions without one use the medians. The context left is
   not modelled as growing with the trigger: it tracks the triggering turn's overshoot (correlation
   `~0.8`), not the context before that turn (`~-0.1`), and pre-switch compactions at `~268K` left
-  less (`40.6K`) than post-switch ones at `~169K` (`47.6K`). The simulator clamps counterfactual
-  context `cf ≥ min(c, SYSTEM)` and caps/shrinks cache writes to `cf` (or `cf - SYSTEM` on cold
-  caches). The analytical optimum, on the all-session medians, is
+  less (`40.6K`) than post-switch ones at `~169K` (`47.6K`). Subagent threads get their own
+  restart medians and growth, shrunk per thread the same way, or the main-thread ones when fewer
+  than `10` subagent compactions (`MIN_COMPACTIONS`) are followed by a request. Main threads write
+  to the 1-hour cache; subagent threads write to the 5-minute one and find it cold after 5 minutes.
+  `replay` prints one curve over all threads and the best trigger for each kind alone. The
+  simulator clamps counterfactual context `cf ≥ min(c, SYSTEM)` and caps/shrinks cache writes to
+  `cf` (or `cf - SYSTEM` on cold caches). The analytical optimum, on the main-thread medians, is
   `T* = R + sqrt(2 g (rf R + K0 / r))`. Bootstrap intervals over `replay` resample the fitted
   weights and the sessions together (discrete nearest-rank percentiles, so `"never"` is not
   interpolated). They do not cover the simulator's own error, which `replay` prints as the gap
@@ -188,7 +194,8 @@ yours is elsewhere. The data directory is outside the repository: it holds your 
   smallest real idle compaction: open if one fired, closed if not. Below that it is drawn, with a
   fixed seed per session, at the open rates of the known gaps followed by another request and of
   the known session ends, which differ widely (sessions are usually closed when finished). Without
-  any real idle compaction every session is assumed open. `replay` also sweeps the idle threshold
+  any real idle compaction every session is assumed open. Subagent threads end with their task
+  and never idle-compact. `replay` also sweeps the idle threshold
   over `100K–200K` and off (`IDLE_GRID`) against the triggers, and its bootstrap reports the best
   pair.
 - **Credit-table check (by hand).** Claude Code caches a GrowthBook flag, `tengu_amber_tally`,
@@ -294,28 +301,40 @@ them is a consistency check, not an independent confirmation:
   cache write, `97%` context read, `8.7K` output (median `8.2K`); post-compaction request
   (`n = 33`) has `50.4K` context (`38.4K` written); growth mean `3.06K` (median `1.61K`) per
   request; one compaction costs `112K` Opus input units plus reading the context.
+- **Subagent threads.** Opus: `19` auto compactions in `45` threads; the first request after one
+  (`n = 18`) has `41.5K` context (`35.5K` written), growth mean `3.52K` (median `2.00K`) per
+  request; `12` threads get their own shrunk value. Sonnet: `45` auto compactions in `102`
+  threads; `n = 45`, `51.6K` context (`45.5K` written), growth mean `5.21K` (median `2.54K`); each
+  thread compacted once, so none gets its own value. Fable ran no subagents. Their summary
+  request is the main-thread one.
 
 ### Optimum
 
 Replayed with idle compaction at `130K` (`--idle-threshold 130000`, the setting in use).
 
-**Use a trigger of `168K`–`200K` (window `201K`–`233K`).** The replay finds `150K`–`220K` within `1%`
-of the best on Opus, and its own error at the trigger in use is `1.4%`, so `190K` (the grid best) and
-`168K` cannot be told apart. `250K` and above cost `1.5%` or more; never compacting, `13%`.
+Main-thread sessions and subagent threads are replayed together, each compacting on its own context.
+
+**Use a trigger of `168K`–`200K` (window `201K`–`233K`) on Opus and Fable, and about `270K` (window
+`303K`) on Sonnet.** The replay finds `150K`–`220K` within `1%` of the best on Opus, and its own error
+at the trigger in use is `1.4%`, so `180K` (the grid best) and `168K` cannot be told apart. `250K`
+and above cost `1.5%` or more; never compacting, `13%`. Sonnet's subagent threads move its best from
+`200K` to `290K`.
 
 | Model (sessions replayed) | flat range (`≤1%` of best) | grid best (window) | `168K` (`201K` window) | `270K` (`303K` window) |
 |---|---|---|---|---|
-| **Opus** (`1069` sessions, `387` comps) | **150K–220K** (`+0.0–0.6%`) | 190K (`223K`, analytic 177K) | +0.3% | +2.0% |
-| **Fable** (`52` own sessions, `16` comps) | **150K–200K** (`≤1.2%`) | 168K (`201K`, analytic 235K) | +0.0% | +1.8% (API) / +0.9% (fit-log) |
-| **Sonnet** (`194` own sessions, `37` comps) | **150K–300K** (`≤1.0%`) | 200K (`233K`, analytic 215K) | +1.0% | +0.3% |
+| **Opus** (`1069` sessions + `45` subagent threads, `387` + `19` comps) | **150K–220K** (`+0.0–0.6%`) | 180K (`213K`, analytic 177K) | +0.3% | +2.0% |
+| **Fable** (`52` own sessions, no subagents, `16` comps) | **150K–200K** (`≤1.2%`) | 168K (`201K`, analytic 235K) | +0.0% | +1.8% (API) / +0.9% (fit-log) |
+| **Sonnet** (`194` own sessions + `102` subagent threads, `37` + `45` comps) | **200K–never** (`≤1.0%`) | 290K (`323K`, analytic 215K) | +3.8% | +0.0% |
 
-- **Opus:** Resampling the fitted weights (`500` `fit-log` samples) and the `1069` sessions together,
-  the grid best is `170K / 190K / 190K` at `10/50/90%`; `168K` costs `0.2 / 0.4 / 0.7%` over the
+- **Opus:** Resampling the fitted weights (`500` `fit-log` samples) and the `1114` threads together,
+  the grid best is `170K / 180K / 190K` at `10/50/90%`; `168K` costs `0.1 / 0.4 / 0.6%` over the
   optimum, `200K` `0.0 / 0.2 / 0.5%` and `270K` `1.4 / 2.0 / 2.5%`. This excludes the simulator's
-  `1.4%` error. Across the 5 full weekly cohorts (`10-27` to `11-24`), the best trigger is `150K`,
-  `180K`, `200K`, `200K` and `200K`, and `200K` is within `1.2%` of each cohort's best (the `12-01`
-  cohort, `125` sessions so far, is best at `170K`, with `200K` at `+1.6%`). Under API weights the
-  grid best is `150K` (`140K–160K` within `0.2%`; `168K` is `+0.7%`, `270K` is `+5.6%`).
+  `1.4%` error. Main threads alone are best at `190K` (`168K` `+0.3%`, `200K` `+0.2%`); subagent
+  threads alone at `168K` (`200K` `+1.4%`, `270K` `+2.6%`), but they make `3%` of the requests.
+  Across the 5 full weekly cohorts (`10-27` to `11-24`), the best trigger is `150K`, `180K`, `200K`,
+  `170K` and `200K`, and `200K` is within `1.2%` of each cohort's best (the `12-01` cohort, `126`
+  threads so far, is best at `170K`, with `200K` at `+1.6%`). Under API weights the grid best is
+  `150K` (`140K–160K` within `0.2%`; `168K` is `+0.7%`, `270K` is `+5.7%`).
 - **Fable:** Has `16` auto compactions of its own (`≥10`) and replays its own sessions using
   `fit-log`'s Fable weights (`[1, 2.03, 2, 0.0227, 5.72]`). The best trigger is `160K` / `170K` / `300K`
   at `10/50/90%` of `498` joint weight-and-session draws (`168K` costs `0.0 / 0.3 / 2.4%` over the
@@ -323,16 +342,20 @@ of the best on Opus, and its own error at the trigger in use is `1.4%`, so `190K
   `16` compactions make it the least certain). (The earlier `250K` recommendation came from replaying
   Opus sessions assuming Fable's half-price API read ratio; on Fable's own higher-growth sessions and
   fitted weights, `250K` costs `+1.5%`.)
-- **Sonnet:** Now has `22` measured auto compactions (`≥10`) and replays its own sessions, at
-  `fit-log`'s `×1.38` its API ratio (`0.69` Opus per token). The curve is flat: the best trigger is
-  `160K / 200K / 280K` at `10/50/90%` of `500` draws (`168K` costs `0.2 / 1.3 / 2.7%`, `200K`
-  `0.0 / 0.2 / 0.8%`, `270K` `0.0 / 0.5 / 1.4%`), against a simulator error of `1.5%`. `127` of
-  its `194` sessions started in the `12-01` week, and the weekly cohorts disagree: the `11-17` one
-  (best `100K`) is dominated by two-request sessions that start at `~175K`, which the replay
-  compacts at once below that context. Under API weights the grid best is `150K`.
+- **Sonnet:** Has `22` measured auto compactions (`≥10`) and replays its own threads, at
+  `fit-log`'s `×1.38` its API ratio (`0.69` Opus per token). Its `102` subagent threads use `38%`
+  of its requests and decide the answer: alone they are best never compacting (`200K` `+3.5%`,
+  `270K` `+0.7%`): a compaction restarts them at `51.6K` and rewrites `45.5K` of it, and their
+  context grows `5.21K` per request against `3.06K` on main threads. Main threads alone are best at `200K` (`270K` `+0.3%`), as before. The
+  best trigger is `250K / 290K / never` at `10/50/90%` of `500` draws (`168K` costs
+  `3.1 / 4.2 / 5.3%`, `200K` `0.7 / 1.3 / 1.9%`, `270K` `0.0 / 0.1 / 0.5%`), against a simulator
+  error of `1.8%`. The weekly cohorts disagree (best `250K`, `190K`, `130K`, never and `220K`): the
+  `11-17` one is dominated by two-request sessions that start at `~175K`, which the replay compacts
+  at once below that context. Under API weights the grid best is `210K` (`270K` `+0.5%`).
 - **Haiku:** `<10` measured auto compactions, so it replays the Opus sessions at its API ratios;
   the optimum is `90K` due to its `5×` rate above `100K`, which the subscription limit also
-  charges, if less steeply (see "Haiku above 100K").
+  charges, if less steeply (see "Haiku above 100K"). Main and subagent threads are both best at
+  `90K`.
 
 ### Idle compaction
 
@@ -342,13 +365,13 @@ of the best on Opus, and its own error at the trigger in use is `1.4%`, so `190K
   session ends: finished sessions are almost always closed, so idle compaction rarely writes a
   summary nobody reads.
 - **Threshold.** The idle threshold barely matters for usage. On Opus, every threshold from `100K` to
-  off is within `0.1%` of the best at its own best trigger. The best is `150K` with a `190K` trigger
+  off is within `0.1%` of the best at its own best trigger. The best is `170K` with a `180K` trigger
   (`100K / 150K / 170K` at `10/50/90%` of the bootstrap), and `130K` costs `0.0 / 0.0 / 0.1%` over
   it. Under API weights the best is `100K` with a `150K` trigger. Fable's best is `100K` (`130K` is
-  `+0.3%`), on `2` known gaps; Sonnet's is `100K` with a `200K` trigger (`130K` is `+0.0%`).
-- **Effect on the trigger.** Modelling idle compaction moves Opus's grid best from `180K` to `190K`
-  (`180K` is `+0.1%`) and cuts the cost of never compacting from `+17%` to `+14%`, since sessions
-  that idle are compacted anyway. Without it, the replay charged a cold rewrite after each real
+  `+0.3%`), on `2` known gaps; Sonnet's is `100K` with a `290K` trigger (`130K` is `+0.2%`).
+- **Effect on the trigger.** Modelling idle compaction leaves Opus's grid best at `180K` (main
+  threads alone move from `180K` to `190K`) and cuts the cost of never compacting from `+16%` to
+  `+13%`, since sessions that idle are compacted anyway. Without it, the replay charged a cold rewrite after each real
   idle compaction, which had not happened.
 
 ### Haiku above 100K
@@ -411,7 +434,7 @@ Other tools replay transcripts to pick the auto-compact trigger, pricing tokens 
 | [Autocompact Threshold Replay](https://autocompact.haoli-agi.com/article/) | A prompt that has the agent replay its own transcripts | depends on the sessions |
 
 The weights move the answer: at API weights this tool's Opus optimum is `150K` rather than
-`190K`. What it adds is the replay on weights fitted to the limit itself, from two fits of the same
+`180K`. What it adds is the replay on weights fitted to the limit itself, from two fits of the same
 transcripts that agree with each other (not independent), with account-level bootstrap ranges, with overlapping accounts attributed,
 Fable fitted per token type, and each session's own post-compaction context. Pooling results
 across accounts and plans is the way to narrow the spread; an export of the fitted weights
