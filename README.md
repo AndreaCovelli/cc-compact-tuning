@@ -60,7 +60,7 @@ or in front of an existing status line command, which gets the same input:
 ```
 
 It appends to `CC_TUNING_RATE_LOG` (default `~/.local/state/claude-statusline/rate-limits.tsv`):
-time, session, model, 5h % and reset, 7d % and reset.
+time, session, model, 5h % and reset, 7d % and reset, plan.
 
 - **When it writes:** only when a session's own numbers change, so an idle session showing
   another account's numbers stays quiet. Only interactive sessions refresh the status line, so
@@ -73,6 +73,12 @@ time, session, model, 5h % and reset, 7d % and reset.
   attributing overlapping accounts by `(session, timestamp)` and preserving single-account
   headless (`claude -p`) usage, which pins down `cw5`, Opus weights, Sonnet, and Fable's own
   weights without single-window leverage issues.
+- **Plan:** `subscriptionType/rateLimitTier` from `~/.claude/.credentials.json` (e.g.
+  `pro/default_claude_ai`, `team/default_raven`; empty on macOS, where credentials are in the
+  Keychain). It is the latest login's, which sessions started before a switch don't use, so a 7d
+  account gets the plan most of its lines carry. Lines logged before this column have none: map
+  their 7d accounts in `plans.json` in the data directory (`{"<7d reset>": "<plan>"}`, which also
+  overrides the logged plan); accounts with neither count as Pro.
 - **Fragile:** the `rate_limits` fields are undocumented; a Claude Code update can change or
   remove them.
 
@@ -141,6 +147,10 @@ yours is elsewhere. The data directory is outside the repository: it holds your 
 - **Fable guard (`fit`).** A hit window that is `≥10%` Fable is flagged until there are at
   least `3` clean ones (`MIN_FABLE_WINDOWS`), so a free Fable factor does not absorb single-window
   error.
+- **Plans (`fit-log`, `fit`).** Plans have different 5-hour budgets. `fit-log` gives every plan
+  other than Pro (`pro/default_claude_ai`) a free budget factor relative to Pro, fitted with the
+  shared weights, which stay per Pro budget; the bootstrap reports it from the resamples that hold
+  both plans. `fit` fits one budget, so it flags hit windows of a non-Pro account.
 - **Rate-limit log fit (`fit-log`).** Groups rows by `(5h reset, 7d reset)`, keeps the
   monotonic progression strictly `<100%` (skipping uncollected future lines, stale dips, `100%`
   censoring, and unexplained `≥8%` jumps), and extracts one whole-window observation (`dp ≥ 15%`)
@@ -155,7 +165,8 @@ yours is elsewhere. The data directory is outside the repository: it holds your 
   5h progression with `dp ≥ 15%`, the 7d percentage on the first and last row gives the 7d rise.
   The ratio is pooled 5h rise over pooled 7d rise, bootstrapped by 7d account. Attribution and jump
   checks are not applied, since external usage counts toward both limits. The 7d value is logged
-  in whole percent, so a single window's ratio is coarse; the pooled one is not.
+  in whole percent, so a single window's ratio is coarse; the pooled one is not. It is computed
+  per plan.
 - **Replay.** Main-thread sessions and subagent threads since the switch to a 200K window
   (`2026-10-27`) are re-run at other triggers, each thread compacting on its own context. The
   summary request is measured from cost-state minus transcript totals (skipping sessions that also

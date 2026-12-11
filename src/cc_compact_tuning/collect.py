@@ -159,7 +159,7 @@ def merge_rate_log(path: Path, store: Store) -> None:
         next(f, None)
         for line in f:
             line = line.rstrip("\n")
-            if line.count("\t") == 6:
+            if line.count("\t") in (6, 7):  # the plan column was added later
                 store["rate_limits"][line] = 1  # the line is its own key
 
 

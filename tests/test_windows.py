@@ -192,3 +192,37 @@ def test_single_account_logged_window_overlapping_attributed_window_is_clean():
     a, b = windows.build(st)
     assert a["single_acct_logged"] and b["attributed"]
     assert not a["flags"] and not b["flags"]
+
+
+def test_account_plans_take_the_majority_and_overrides_win():
+    lines = [
+        _log_line(1, "s1", 10, 5 * H, "acct-a") + "\tteam/default_raven",
+        _log_line(2, "s2", 11, 5 * H, "acct-a") + "\tteam/default_raven",
+        _log_line(3, "s3", 12, 5 * H, "acct-a") + "\tpro/default_claude_ai",  # session from before a switch
+        _log_line(4, "s1", 20, 6 * H, "acct-b") + "\t",
+        _log_line(5, "s1", 30, 7 * H, "acct-c"),  # logged before the plan column
+        "time\tsession\tmodel\tfive_hour_pct\tfive_hour_resets_at\tseven_day_pct\tseven_day_resets_at\tplan",
+    ]
+    assert windows.account_plans(lines) == {"acct-a": "team/default_raven"}
+    assert windows.account_plans(lines, {"acct-c": "team/default_raven", "acct-a": "pro"}) == {
+        "acct-a": "pro",
+        "acct-c": "team/default_raven",
+    }
+
+
+def test_load_plans_reads_the_map_or_nothing(tmp_path):
+    assert windows.load_plans(tmp_path / "plans.json") == {}
+    (tmp_path / "plans.json").write_text('{"1797433200": "team/default_raven"}')
+    assert windows.load_plans(tmp_path / "plans.json") == {"1797433200": "team/default_raven"}
+
+
+def test_hit_window_on_another_plan_is_flagged():
+    st = store_with([request(60, out=10) | dict(session="sessaaaa-1")])
+    st["rate_limits"] = {
+        _log_line(90, "sessaaaa-1", 50, 5 * H, "acct-a"): 1,
+        _log_line(4.5 * H, "sessaaaa-1", 100, 5 * H, "acct-a"): 1,
+    }
+    (w,) = windows.build(st)
+    assert not w["flags"]
+    (w,) = windows.build(st, {"acct-a": "team/default_raven"})
+    assert w["flags"] == [f"team/default_raven account: its budget is not {windows.REFERENCE_PLAN}'s"]

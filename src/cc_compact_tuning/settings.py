@@ -23,3 +23,8 @@ class Settings(BaseSettings):
     @property
     def store(self) -> Path:
         return self.data_dir / "store.json.gz"
+
+    @property
+    def plans(self) -> Path:
+        """The user's plan map {7d reset: plan} for accounts logged before the plan column."""
+        return self.data_dir / "plans.json"

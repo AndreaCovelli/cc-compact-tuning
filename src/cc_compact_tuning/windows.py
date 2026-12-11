@@ -9,13 +9,21 @@ windows keep all requests in the time span so unlogged headless (`claude -p`) ru
 
 A window is flagged when the transcripts cannot explain when it started (its account was used more
 than 10 minutes before the first logged request), when two unattributed windows overlap, when a
-multi-account window has too many unattributed tokens (>5%), or when a large share of Fable
-appears in fewer than MIN_FABLE_WINDOWS clean windows.
+multi-account window has too many unattributed tokens (>5%), when a large share of Fable
+appears in fewer than MIN_FABLE_WINDOWS clean windows, or when its account is on another plan than
+REFERENCE_PLAN (plans have different budgets, and `fit` fits one).
+
+A 7d account's plan is the one most of its log lines carry (the status line logs the plan of the
+latest login, which sessions started before a switch don't use), overridden by the user's plan map
+(`plans.json` in the data directory, {7d reset: plan}) for lines logged before the plan column.
+Accounts with neither are taken to be on REFERENCE_PLAN.
 """
 
 import collections
 import itertools
+import json
 from collections.abc import Callable, Iterable
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -26,7 +34,9 @@ from .store import Store
 LENGTH = 5 * 3600  # a 5-hour window
 WEEK = 7 * 86400
 # A rate-limit log line: (t, session8, model, pct5, reset5, pct7, acct7), pct7 NaN when not logged.
+# Lines logged since the plan column have an eighth field, the plan; `account_plans` reads it.
 Row = tuple[float, str, str, float, int, float, str]
+REFERENCE_PLAN = "pro/default_claude_ai"  # subscriptionType/rateLimitTier; budgets are relative to it
 SLACK = 600
 FABLE_SHARE = 0.1  # a window with at least this share of Fable (at API prices) identifies it
 MIN_FABLE_WINDOWS = 3
@@ -48,6 +58,21 @@ def parse_rate_log(lines: Iterable[str]) -> list[Row]:
         except ValueError:
             continue
     return sorted(rows)
+
+
+def load_plans(path: Path) -> dict[str, str]:
+    """The user's plan map {7d reset: plan} from `path`, or {} when there is none."""
+    return {str(k): str(v) for k, v in json.loads(path.read_text()).items()} if path.exists() else {}
+
+
+def account_plans(lines: Iterable[str], overrides: dict[str, str] | None = None) -> dict[str, str]:
+    """Plan of each 7d account: `overrides` first, else the plan most of its log lines carry."""
+    votes: dict[str, collections.Counter[str]] = collections.defaultdict(collections.Counter)
+    for line in lines:
+        p = line.rstrip("\n").split("\t")
+        if len(p) > 7 and p[0] != "time" and p[6] and p[7]:
+            votes[p[6]][p[7]] += 1
+    return {a: c.most_common(1)[0][0] for a, c in votes.items()} | (overrides or {})
 
 
 def session_timeline(
@@ -162,11 +187,12 @@ def compaction_model(R: list[dict[str, Any]]) -> Callable[[dict[str, Any]], str]
     )
 
 
-def build(store: Store) -> list[dict[str, Any]]:
+def build(store: Store, plan_overrides: dict[str, str] | None = None) -> list[dict[str, Any]]:
     R = sorted(store["requests"].values(), key=lambda r: r["t"])
     T = np.array([r["t"] for r in R])
     logins = sorted(lg["t"] for lg in store["logins"].values())
     log_rows = parse_rate_log(store["rate_limits"])
+    plans = account_plans(store["rate_limits"], plan_overrides)
     timeline = session_timeline(log_rows)
     model_of = compaction_model(R)
 
@@ -233,6 +259,10 @@ def build(store: Store) -> list[dict[str, Any]]:
         jump = has_unexplained_jump(rising(own_log), R, T)
         if jump is not None:
             flags.append(f"unexplained +{jump[0]:.0f}% jump in rate-limit log (external usage)")
+        acct = hit_acct if is_attr else next(iter(accts), None) if single_acct_logged else None
+        plan = plans.get(acct, REFERENCE_PLAN) if acct is not None else REFERENCE_PLAN
+        if plan != REFERENCE_PLAN:
+            flags.append(f"{plan} account: its budget is not {REFERENCE_PLAN}'s")
 
         anchor = login if login and login >= start - SLACK else w[0]["t"]
         if anchor - start > SLACK:
@@ -275,8 +305,8 @@ def build(store: Store) -> list[dict[str, Any]]:
     return out
 
 
-def report(store: Store) -> None:
-    for w in build(store):
+def report(store: Store, plan_overrides: dict[str, str] | None = None) -> None:
+    for w in build(store, plan_overrides):
         X = w["X"].sum(0)
         tag = " [attr]" if w["attributed"] else ""
         print(

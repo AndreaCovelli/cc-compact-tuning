@@ -205,9 +205,11 @@ def show(name, f):
     )
 
 
-def report(store: Store, data_dir: Path, n_boot: int = 1000) -> None:
+def report(
+    store: Store, data_dir: Path, n_boot: int = 1000, plan_overrides: dict[str, str] | None = None
+) -> None:
     """Print the fits, diagnostics, profile and bootstrap; save the bootstrap for the replay."""
-    raw_ws = build(store)
+    raw_ws = build(store, plan_overrides)
     all_ws, has_sum = with_summaries(raw_ws, store)
     clean = [w for w in all_ws if not w["flags"]]
     raw_clean = [w for w in raw_ws if not w["flags"]]

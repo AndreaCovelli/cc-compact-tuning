@@ -60,12 +60,13 @@ def main(argv: Sequence[str] | None = None) -> None:
         _collect(s)
         return
     st = store.load(s.store)
+    plans = windows.load_plans(s.plans)
     if a.cmd == "windows":
-        windows.report(st)
+        windows.report(st, plans)
     elif a.cmd == "fit":
-        fit.report(st, s.data_dir, a.bootstrap)
+        fit.report(st, s.data_dir, a.bootstrap, plans)
     elif a.cmd == "replay":
         idle = max(a.idle_threshold, 100_000) if a.idle_threshold > 0 else replay.IDLE_OFF
         replay.report(st, s.data_dir, a.weights, MODELS[a.model], idle)
     elif a.cmd == "fit-log":
-        fit_log.report(st, s.data_dir, a.log or s.rate_log, a.synthetic)
+        fit_log.report(st, s.data_dir, a.log or s.rate_log, a.synthetic, plans)

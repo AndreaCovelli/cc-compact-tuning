@@ -28,11 +28,12 @@ def test_read_log_merges_saved_lines_skips_incomplete_and_future(tmp_path, empty
     ]
 
 
-def test_fit_recovers_weights_from_two_concurrent_accounts_with_cw5_and_free_fable(empty_store):
+def test_fit_recovers_weights_and_plan_budget_from_two_concurrent_accounts(empty_store):
     rng = np.random.default_rng(2)
     bud = 9e6
     cw5_w, read_w, out_w = 1.9, 0.036, 7.2
     son_fac = 1.6
+    team = 1.24  # acct-b's plan has a 1.24x larger budget
     fw, fr, fo = 7.0, 0.108, 25.2  # Fable: 3.5x write, 3.0x read, 3.5x out vs Opus
     v_opus = np.array([1.0, cw5_w, 2.0, read_w, out_w]) / bud
     v_fab = np.array([0.5 * fw, fw * (cw5_w / 2.0), fw, fr, fo]) / bud
@@ -50,12 +51,13 @@ def test_fit_recovers_weights_from_two_concurrent_accounts_with_cw5_and_free_fab
         w_cw1 = rng.uniform(0.3, 3.0)
         w_cr = rng.uniform(0.3, 3.0)
         w_out = rng.uniform(0.3, 3.0)
+        mix = (w_i // 2) % 4  # both accounts see every model mix
         for j in range(40):
-            if w_i % 4 == 0:
+            if mix == 0:
                 model = ("claude-opus-5-5", "claude-fable-5-2")[j % 2]
-            elif w_i % 4 == 1:
+            elif mix == 1:
                 model = ("claude-sonnet-5-5", "claude-opus-5-5")[j % 2]
-            elif w_i % 4 == 2:
+            elif mix == 2:
                 model = "claude-fable-5-2" if j % 3 != 0 else "claude-opus-5-5"
             else:
                 model = "claude-opus-5-5"
@@ -80,8 +82,9 @@ def test_fit_recovers_weights_from_two_concurrent_accounts_with_cw5_and_free_fab
                 pct += 100.0 * son_fac * 0.5 * float(x @ v_opus)
             else:
                 pct += 100.0 * float(x @ v_fab)
-            if pct < 99.0:
-                rows.append((r["t"] + 1.0, sess[:8], model, round(pct), r5, acct))
+            pct_logged = pct / (team if acct == "acct-b" else 1.0)
+            if pct_logged < 99.0:
+                rows.append((r["t"] + 1.0, sess[:8], model, round(pct_logged), r5, acct))
 
         # Add a stale dip and a 100% right-censored row; both must be filtered out cleanly.
         rows.append((t_base + 600.0, f"s{w_i:02d}-0-long"[:8], "opus", 1.0, r5, acct))
@@ -91,8 +94,9 @@ def test_fit_recovers_weights_from_two_concurrent_accounts_with_cw5_and_free_fab
     rows.append((450_000.0, "s00-0-lo", "opus", 12.0, 468_000, "acct-other"))
     empty_store["rate_limits"] = {_line(*row): 1 for row in rows}
     parsed = fit_log.read_log(fit_log.Path("/nonexistent"), empty_store)
-    W, unattr, _ = fit_log.log_windows(parsed, empty_store, add_summaries=False)
+    W, unattr, _ = fit_log.log_windows(parsed, empty_store, add_summaries=False, plans={"acct-b": "team/x"})
     assert len(W) == 24 and unattr == 0.0
+    assert {w["plan"] for w in W if w["acct"] == "acct-a"} == {fit_log.REFERENCE_PLAN}
 
     f = fit_log.fit(W, free_cw5=True, fable_mode="free")
     assert f["cw5"] == pytest.approx(cw5_w, rel=0.1)
@@ -102,6 +106,8 @@ def test_fit_recovers_weights_from_two_concurrent_accounts_with_cw5_and_free_fab
     assert f["fable_ratios"] == pytest.approx((3.5, 3.0, 3.5), rel=0.1)
     assert f["fable_read"] == pytest.approx(0.108 / 3.5, rel=0.1)
     assert f["budget"] == pytest.approx(bud, rel=0.1)
+    assert f["ref_plan"] == fit_log.REFERENCE_PLAN
+    assert f["plans"]["team/x"] == pytest.approx(team, rel=0.03)
 
 
 def test_single_account_log_window_preserves_headless_requests(empty_store):
@@ -144,10 +150,10 @@ def test_log_windows_skips_unexplained_jump(empty_store):
 
 def test_synthetic_generates_clean_two_account_store(empty_store):
     rng = np.random.default_rng(9)
-    for k in range(4):
+    for k in range(12):
         t0 = 50_000.0 * (k + 1)
         for j in range(10):
-            m = "claude-fable-5-2" if (k % 2 and j % 2) else "claude-opus-5-5"
+            m = "claude-fable-5-2" if ((k // 2) % 2 and j % 2) else "claude-opus-5-5"  # both accounts
             empty_store["requests"][f"{k}-{j}"] = request(
                 t0 + 60.0 * j,
                 m,
@@ -159,10 +165,13 @@ def test_synthetic_generates_clean_two_account_store(empty_store):
         empty_store["hits"][f"h{k}"] = dict(
             t=t0 + 1000.0, kind="5h", reset=t0 + 18_000.0, text="", session=f"orig-{k}"
         )
-    rows, S_syn = fit_log.synthetic(empty_store)
-    W, _, _ = fit_log.log_windows(rows, S_syn, add_summaries=False, min_dp=10.0)
-    assert len(W) == 4 and len({w["acct"] for w in W}) == 2
-    assert fit_log.fit(W, free_cw5=True, fable_mode="flat")["rms"] < 1.0
+    rows, S_syn, plans = fit_log.synthetic(empty_store)
+    W, _, _ = fit_log.log_windows(rows, S_syn, add_summaries=False, min_dp=10.0, plans=plans)
+    assert len(W) == 12 and len({w["acct"] for w in W}) == 2
+    f = fit_log.fit(W, free_cw5=True, fable_mode="flat")
+    assert f["rms"] < 1.0
+    plan, factor = fit_log.SYNTHETIC_PLAN
+    assert f["plans"][plan] == pytest.approx(factor, rel=0.05)
 
 
 def test_weekly_ratio_recovers_7d_rate_and_skips_censored_and_small_windows():

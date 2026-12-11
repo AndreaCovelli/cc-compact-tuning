@@ -8,7 +8,7 @@ import pytest
 
 from cc_compact_tuning import store
 from cc_compact_tuning.collect import merge_rate_log
-from cc_compact_tuning.windows import parse_rate_log
+from cc_compact_tuning.windows import account_plans, parse_rate_log
 
 SCRIPT = Path(__file__).parents[1] / "statusline" / "rate-limit-log.sh"
 pytestmark = pytest.mark.skipif(not (shutil.which("bash") and shutil.which("jq")), reason="needs bash and jq")
@@ -24,7 +24,15 @@ def status(session: str = "0e19b488-aaaa", pct5: float = 25, pct7: float = 40, *
 
 
 def run(tmp_path: Path, data: dict, *args: str, **env: str) -> str:
-    env = os.environ | {"HOME": str(tmp_path), "CC_TUNING_RATE_LOG": str(tmp_path / "log.tsv")} | env
+    env = (
+        os.environ
+        | {
+            "HOME": str(tmp_path),
+            "CLAUDE_CONFIG_DIR": str(tmp_path / ".claude"),
+            "CC_TUNING_RATE_LOG": str(tmp_path / "log.tsv"),
+        }
+        | env
+    )
     out = subprocess.run(
         ["bash", str(SCRIPT), *args], input=json.dumps(data), env=env, capture_output=True, text=True
     )
@@ -49,6 +57,18 @@ def test_logs_only_changes_in_the_format_collect_reads(tmp_path):
         ("0e19b488", 26.0, 1794486000, 40.0, "1795068000"),
         ("a4533925", 25.0, 1794486000, 40.0, "1795068000"),
     ]
+
+
+def test_logs_the_plan_of_the_login(tmp_path):
+    run(tmp_path, status())  # no credentials file: empty plan
+    creds = dict(claudeAiOauth=dict(accessToken="x", subscriptionType="team", rateLimitTier="default_raven"))
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude" / ".credentials.json").write_text(json.dumps(creds))
+    run(tmp_path, status(pct5=26))
+    lines = (tmp_path / "log.tsv").read_text().splitlines()
+    assert lines[0].endswith("\tplan")
+    assert [ln.split("\t")[7] for ln in lines[1:]] == ["", "team/default_raven"]
+    assert account_plans(lines) == {"1795068000": "team/default_raven"}
 
 
 def test_without_rate_limits_logs_nothing(tmp_path):

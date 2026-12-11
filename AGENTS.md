@@ -11,8 +11,8 @@ results. Run `mise run check` before committing; CI runs the same checks.
 - Index token categories through `pricing.CATS`, never a different order. Weights are per Opus
   token, relative to uncached input = 1.
 - Model ids and prices live only in `pricing.py`.
-- `statusline/rate-limit-log.sh` writes the columns that `collect` and `windows.parse_rate_log`
-  read; change them together.
+- `statusline/rate-limit-log.sh` writes the columns that `collect`, `windows.parse_rate_log` and
+  `windows.account_plans` read; change them together. Old logs lack the last (plan) column.
 - `collect` must stay merge-only and idempotent: Claude Code deletes old transcripts, and the
   store is the only remaining copy. Don't drop or rename store sections without a migration in
   `store.load`.
