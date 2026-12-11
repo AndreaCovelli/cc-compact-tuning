@@ -194,6 +194,21 @@ def test_single_account_logged_window_overlapping_attributed_window_is_clean():
     assert not a["flags"] and not b["flags"]
 
 
+def test_rate_log_lines_after_a_power_cut_keep_the_text_after_the_nuls():
+    good = _log_line(2, "s2", 11, 5 * H, "acct-a")
+    lines = [
+        "\0" * 130 + good,
+        "17963\tse" + "\0" * 60 + _log_line(3, "s3", 12, 5 * H, "acct-a"),  # partial lost line
+        "\0" * 65,
+    ]
+    assert windows.parse_rate_log(lines) == [
+        (2.0, "s2", "opus", 11.0, 5 * H, 10.0, "acct-a"),
+        (3.0, "s3", "opus", 12.0, 5 * H, 10.0, "acct-a"),
+    ]
+    plan_line = "\0" * 9 + good + "\tteam/default_raven"
+    assert windows.account_plans([plan_line]) == {"acct-a": "team/default_raven"}
+
+
 def test_account_plans_take_the_majority_and_overrides_win():
     lines = [
         _log_line(1, "s1", 10, 5 * H, "acct-a") + "\tteam/default_raven",

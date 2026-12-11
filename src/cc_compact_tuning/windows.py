@@ -45,11 +45,18 @@ JUMP_MIN_DP = 8.0  # a log jump at least this many points ...
 JUMP_MIN_API_PER_PP = 25e3  # ... with fewer API-weighted tokens per point is external usage
 
 
+def _fields(line: str) -> list[str]:
+    """Columns of a rate-limit log line. A power cut can leave NULs (and a partial line before
+    them) where unflushed lines were, and the next line is appended after them, so only the text
+    after the last NUL is a line."""
+    return line.rstrip("\n").rpartition("\0")[2].split("\t")
+
+
 def parse_rate_log(lines: Iterable[str]) -> list[Row]:
     """Parse rate-limit TSV lines into sorted rows; lines without pct5, reset5 or acct7 are dropped."""
     rows = []
     for line in lines:
-        p = line.rstrip("\n").split("\t")
+        p = _fields(line)
         if len(p) < 7 or p[0] == "time" or not p[3] or not p[4] or not p[6]:
             continue
         try:
@@ -69,7 +76,7 @@ def account_plans(lines: Iterable[str], overrides: dict[str, str] | None = None)
     """Plan of each 7d account: `overrides` first, else the plan most of its log lines carry."""
     votes: dict[str, collections.Counter[str]] = collections.defaultdict(collections.Counter)
     for line in lines:
-        p = line.rstrip("\n").split("\t")
+        p = _fields(line)
         if len(p) > 7 and p[0] != "time" and p[6] and p[7]:
             votes[p[6]][p[7]] += 1
     return {a: c.most_common(1)[0][0] for a, c in votes.items()} | (overrides or {})
