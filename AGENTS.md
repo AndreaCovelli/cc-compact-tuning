@@ -1,7 +1,6 @@
 # AGENTS.md
 
-Read `README.md` first: it covers usage, development commands, the method and the current
-results. Run `mise run check` before committing; CI runs the same checks.
+Read `README.md` first. Run `mise run check` before committing.
 
 ## Code
 

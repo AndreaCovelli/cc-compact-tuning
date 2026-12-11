@@ -22,22 +22,20 @@ separating Claude Code harness and user-config changes from model behavior.
   1. **2026-11-10 (following `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` at `2026-11-09 22:37 UTC`):**
      Thinking tokens stepped down `~12–18%` per message (`~25%` per prompt), deep-reasoning
      turns (`>500` thinking tokens) fell `~22–26%` relative to baseline, and zero-thinking
-     turns rose `+4pp`. Same-version `v2.1.321` transcripts confirm that enabling this flag
-     (skipping `/api/claude_cli/bootstrap` `client_data`/`atis` and disabling GrowthBook
-     feature flags—including the disk cache—so flags/betas reverted to built-in code defaults)
-     caused the overnight beta and system-prompt switch, making the client flag toggle the
-     primary candidate cause rather than a version upgrade or model nerf (though observational
-     logs cannot strictly rule out a simultaneous server-side change without unsetting the flag).
+     turns rose `+4pp`. Same-version `v2.1.321` transcripts confirm that enabling this flag,
+     which reverted feature flags and betas to built-in code defaults, caused the overnight beta
+     and system-prompt switch, making it the primary candidate cause rather than a version upgrade
+     or model nerf (see Limits).
   2. **2026-12-01 (`11:27 UTC`):** A second drop in reply length and thinking depth aligned
      with adding a conciseness section (`## Length`) to the user's `~/.claude/CLAUDE.md`.
 
 ## Data and method
 
-Measured on one user's **Claude Pro** accounts, matching the dataset behind [`README.md`](../README.md).
+Measured on one user's **Claude Pro** accounts and, from Dec 3, one **Claude Team Standard** seat,
+matching the dataset behind [`README.md`](../README.md).
 No message text, personal project names, or transcript excerpts are stored in this repository.
 
-- **Transcripts:** `2,223` JSONL files covering `2026-10-13` to `2026-12-06` (`2026-10-03` to
-  `2026-10-12` were pruned before `cleanupPeriodDays: 365` was enabled). Globally deduplicated
+- **Transcripts:** `2,223` JSONL files covering `2026-10-13` to `2026-12-06`. Globally deduplicated
   by `message.id` (merging streaming content blocks and taking final/max `usage`) and user
   `uuid` (preventing `--resume` double-counting): **`66,084` `claude-opus-5-5` messages**
   (`64,462` interactive main-thread, `1,619` subagent, `3` headless; temporary `/tmp/*` test
@@ -56,13 +54,10 @@ No message text, personal project names, or transcript excerpts are stored in th
   because the 2026-10-27 switch to a 200K compaction window tripled continuation summaries and
   otherwise creates a spurious pushback spike.
 - **Output-integrity scan:** Swept all `2,235` transcripts through Dec 6 (`66,369` deduplicated
-  `claude-opus-5-5` messages, `23,547` text-bearing, `15.69M` output characters) for encoding or
-  control glitches, mojibake, unexpected foreign scripts absent from session user/tool input,
-  leaked system/XML tags, repetition loops, double-word stutters, malformed prose tokens,
-  `max_tokens` truncations, unclosed code fences, corrupted `Write`/`Edit` inputs, inline
-  mid-sentence self-corrections, and explicit prior-claim reversal notices. Every regex hit was
-  manually inspected to filter out markdown layout, code/LaTeX, proper nouns, and discussions of
-  encoding or bugs.
+  `claude-opus-5-5` messages, `23,547` text-bearing, `15.69M` output characters) for the checks
+  in "Output integrity and self-corrections", plus corrupted `Write`/`Edit` inputs. Every regex
+  hit was manually inspected to filter out markdown layout, code/LaTeX, proper nouns, and
+  discussions of encoding or bugs.
 - **Quota data:** In-memory merge of `store.json.gz` with Dec 3–6 transcripts and the full
   status-line `rate-limits.tsv` (`75,883` requests, `169` hits, `11,730` rate-limit lines,
   `2026-11-12` to `2026-12-06`), evaluated with [`fit.py`](../src/cc_compact_tuning/fit.py) and
@@ -109,9 +104,11 @@ No message text, personal project names, or transcript excerpts are stored in th
   within `1pp`: `55.0%` vs `54.6%`, `35.0%` vs `34.6%`, `83.0%` vs `82.1%`, and `97.0%` vs
   `97.2%` (Dec 6 00:28).
 - **Large residuals in Dec:** Two windows drive `rms` from `~2pp` to `3.01pp`: Dec 4 15:26
-  (`obs = 93.0%`, `pred = 115.3%`, `rel = 1.240`, `opus = 0.98`, i.e. *higher* apparent
-  capacity) and Dec 3 00:35 (`obs = 93.0%`, `pred = 82.9%`, `opus = 0.01`, the Dec 2
-  controlled Haiku >100K test window documented in [`README.md`](../README.md)).
+  (`obs = 93.0%`, `pred = 115.3%`, `rel = 1.240`, `opus = 0.98`): the Team Standard seat's
+  first window (resetting 16:20 CET), whose larger budget (`×1.244` Pro's in the README's per-plan
+  fit) explains the higher apparent capacity; and Dec 3 00:35 (`obs = 93.0%`, `pred = 82.9%`,
+  `opus = 0.01`, the Dec 2 controlled Haiku >100K test window documented in
+  [`README.md`](../README.md)).
 
 ### 7-day weekly limit (`n = 98`, Nov 12 – Dec 6)
 
@@ -158,9 +155,7 @@ skill explicitly reducing search calls, and more follow-up Q&A turns in that wee
 
 ### Output integrity and self-corrections
 
-Across all `66,369` deduplicated Opus messages (`23,547` text-bearing, `15.69M` characters across
-`2,235` transcripts through Dec 6), manual verification of every automated hit shows no garbled
-output or token-corruption drift:
+Manual verification of every automated hit shows no garbled output or token-corruption drift:
 
 | Check | Real glitches | Notes |
 |---|---:|---|
@@ -172,9 +167,6 @@ output or token-corruption drift:
 | Truncations (`max_tokens`), unclosed fences, empty `end_turn` | `0` | `refusal`: `3` total (`2` pre-Nov 10, `1` Nov 23, `0` Dec 1–6) |
 | User prompts mentioning garbling, gibberish, loops, or truncation | `0` | All `20` matches referenced project code, slides, or pasted text |
 | Leaked harness/system tags (`<\|…\|>`, `<antml:…>`, `<system-reminder>`) | `1` | Nov 13: emitted a fabricated `<system-reminder>` background-task completion tag 1s after starting a background poll, acted on it prematurely, then immediately caught and reverted the local action |
-
-Self-correction patterns split cleanly between mid-sentence stumbles (flat/absent) and deliberate
-prior-claim reversal notices (driven by `CLAUDE.md`):
 
 - **Inline mid-sentence stumbles** (`... correction:`, `wait, no`, `scratch that`, `actually, no`):
   `1` genuine instance across `15.69M` characters (a command-name slip immediately corrected
@@ -225,8 +217,7 @@ reveals four distinct harness/config shifts across `v2.1.296`–`v2.1.337`:
 2. **`B` (Oct 26 – Nov 9, long-prompt A/B test, `n = 10,968`):** A GrowthBook-gated ~15K-char
    XML system prompt (`v2.1.310`–`v2.1.319`, `block 1 = 2,876` chars) that explicitly instructed
    the assistant to announce its plan before the first tool call and give brief progress updates
-   while working—driving the `+8.7pp` jump in mid-loop text attached to tool calls. That
-   instruction appeared only in `B`, not in normal baseline `A`.
+   while working.
 3. **`C` → `D` (Nov 9 `22:37 UTC` flag toggle, then `v2.1.328` on Nov 19):**
    - At `2026-11-09 22:37 UTC`, the user set `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` to
      opt out of server-side `atis` (`x-cc-atis`) experiments (previously seen in `a40` and `add`
@@ -249,10 +240,9 @@ reveals four distinct harness/config shifts across `v2.1.296`–`v2.1.337`:
      chars once `<pasted_content>` became default-on in code and added a privacy notice, while
      the GrowthBook-gated betas remained off.
 4. **`E` (Dec 1 `11:27 UTC` – Dec 6, `n = 3,865`):** The user added a `## Length` conciseness
-   section to `~/.claude/CLAUDE.md` (following position-holding rules on Nov 23—which drove the
-   explicit reversal-notice step in Section 2—and scope/assumption rules on Nov 27). Separately,
-   `effort=xhigh` appeared on `133` interactive Opus messages in Dec 1–6 (median thinking `300`,
-   mean `1,152` vs `high` median `78`, mean `304`).
+   section to `~/.claude/CLAUDE.md` (after position-holding rules on Nov 23 and scope/assumption
+   rules on Nov 27). Separately, `effort=xhigh` appeared on `133` interactive Opus messages in
+   Dec 1–6 (median thinking `300`, mean `1,152` vs `high` median `78`, mean `304`).
 
 ### Controlled deltas across regimes
 
@@ -304,13 +294,10 @@ immediately on `2026-11-10` (`+0.047`) and stayed positive on **25 of 26 days** 
   turns after user prompts, and after block-1 prompt length was restored on Nov 19 (`D`).
   Because the discrete step aligns to the exact hour of enabling
   `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` (confirmed on `v2.1.321`), switching from
-  GrowthBook-rolled-out defaults and `client_data` (dropping `inline-tools-2026-09-15`,
-  `advisor-tool-2026-03-01`, and `message-threads-2026-08-12`; enabling
-  `tool-provenance-2026-10-26`) to built-in code defaults is the primary candidate cause—not a
-  `v2.1.319` → `v2.1.322` upgrade or Opus nerf. Because the flag stayed enabled afterward,
-  observational transcripts still cannot strictly rule out a simultaneous server-side retune
-  without re-testing with the flag unset. Either way, the reduced thinking budget did not
-  degrade observed coding outcomes, error rates, or friction.
+  GrowthBook-rolled-out defaults and `client_data` to built-in code defaults is the primary
+  candidate cause—not a `v2.1.319` → `v2.1.322` upgrade or Opus nerf (see Limits). Either way,
+  the reduced thinking budget did not degrade observed coding outcomes, error rates, or
+  friction.
 
 ### Other cohorts
 
@@ -321,7 +308,7 @@ immediately on `2026-11-10` (`+0.047`) and stayed positive on **25 of 26 days** 
 ## Limits
 
 - **Missing first 10 days:** Transcripts from `2026-10-03` to `2026-10-12` were pruned before
-  collection, so changes before Oct 13 cannot be measured.
+  `cleanupPeriodDays: 365` was enabled, so changes before Oct 13 cannot be measured.
 - **No controlled benchmark:** Real-world work shifts in task mix over time; project, context,
   and prompt-length fixed effects control for coarse workload shifts, not within-project task
   difficulty.
