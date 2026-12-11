@@ -70,9 +70,9 @@ IDLE_DEFAULT = 200e3  # Claude Code's default idle threshold
 IDLE_GRID = (*(100e3 + 10e3 * i for i in range(11)), IDLE_OFF)  # 100K is Claude Code's lowest
 CACHE_TTL = {False: 3600, True: 300}  # main threads write to the 1-hour cache, subagents to the 5-minute one
 
-FITTED_W = [1, 2.03, 2, 0.0369, 8.02]  # input, 5m write, 1h write, read, output (per Opus token, fit-log)
+FITTED_W = [1, 2.01, 2, 0.0373, 7.96]  # input, 5m write, 1h write, read, output (per Opus token, fit-log)
 FITTED_MODEL_W: dict[str, list[float]] = {
-    MODELS["fable"]: [1, 2.03, 2, 0.0227, 5.72],
+    MODELS["fable"]: [1, 2.01, 2, 0.0226, 5.72],
 }  # per-model fitted weights in that model's own tokens (fit-log)
 FITTED_FACTOR: dict[str, float] = {
     MODELS["sonnet"]: 1.38,
