@@ -107,8 +107,8 @@ Claude Code deletes transcripts older than `cleanupPeriodDays`, which is 30 by d
 it (e.g. `"cleanupPeriodDays": 365` in `~/.claude/settings.json`) keeps them longer. `collect` saves what the analysis needs into
 `~/.local/share/cc-compact-tuning/store.json.gz`, so
 nothing is lost when a transcript goes. That is per-request token counts, compactions,
-limit hits, logins, cost-state records and the rate-limit log. It comes to about 2.3 MB
-for 58K requests. Tool output and message text are not kept.
+limit hits, logins, cost-state records and the rate-limit log. It comes to about 3.9 MB
+for 83K requests. Tool output and message text are not kept.
 
 A systemd user timer runs `mise run collect` daily:
 
