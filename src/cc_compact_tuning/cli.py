@@ -1,6 +1,7 @@
 """cc-compact-tuning: collect transcripts, fit the usage weights, replay compaction triggers."""
 
 import argparse
+import datetime as dt
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -53,6 +54,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     lg = sub.add_parser("fit-log", help="fit the usage weights to the status line's rate-limit log")
     lg.add_argument("log", nargs="?", type=Path, help="log file (default: the status line's)")
     lg.add_argument("--synthetic", action="store_true", help="fit a log made from known weights instead")
+    lg.add_argument(
+        "--step",
+        type=dt.date.fromisoformat,
+        metavar="DATE",
+        help="also fit the budget of windows from DATE (YYYY-MM-DD, local) relative to those before",
+    )
     a = p.parse_args(argv)
 
     s = Settings()
@@ -69,4 +76,5 @@ def main(argv: Sequence[str] | None = None) -> None:
         idle = max(a.idle_threshold, 100_000) if a.idle_threshold > 0 else replay.IDLE_OFF
         replay.report(st, s.data_dir, a.weights, MODELS[a.model], idle)
     elif a.cmd == "fit-log":
-        fit_log.report(st, s.data_dir, a.log or s.rate_log, a.synthetic, plans)
+        step = dt.datetime.combine(a.step, dt.time()).astimezone().timestamp() if a.step else None
+        fit_log.report(st, s.data_dir, a.log or s.rate_log, a.synthetic, plans, step)

@@ -28,6 +28,7 @@ uv run --locked cc-compact-tuning replay --weights 1 1.25 2 0.05 5   # with othe
 uv run --locked cc-compact-tuning replay --model fable   # priced as fable, sonnet or haiku
 uv run --locked cc-compact-tuning replay --idle-threshold 130000   # your CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS
 uv run --locked cc-compact-tuning fit-log             # weights from the status line's rate-limit log
+uv run --locked cc-compact-tuning fit-log --step 2026-12-11   # did the budget change on that date?
 uv run --locked cc-compact-tuning fit-log --synthetic # check that fit on a log made from known weights
 ```
 
@@ -159,6 +160,10 @@ yours is elsewhere.
   rise. The ratio is pooled 5h rise over pooled 7d rise, bootstrapped by 7d account. The 7d value is
   logged in whole percent, so a single window's ratio is coarse; the pooled one is not. It is
   computed per plan.
+- **Budget change (`fit-log --step DATE`).** Refits with one more free factor shared by all plans:
+  the budget of windows starting on or after `DATE` (local midnight) relative to those before,
+  bootstrapped by 7d account. It also prints the weekly ratio before and from `DATE`. A factor
+  below `1` means a smaller 5-hour budget.
 - **Replay.** Main-thread sessions and subagent threads since the switch to a 200K window
   (`2026-10-27`) are re-run at other triggers, each thread compacting on its own context. The
   summary request is measured from cost-state minus transcript totals (skipping sessions that also

@@ -198,3 +198,22 @@ def test_weekly_ratio_recovers_7d_rate_and_skips_censored_and_small_windows():
     assert wr["ratio"] == pytest.approx(true, rel=0.05)
     assert wr["q"][0] <= wr["ratio"] <= wr["q"][2]
     assert set(wr["by_acct"]) == {"1000000", "1604800"}
+
+
+def test_fit_recovers_budget_step_and_skips_it_without_windows_on_both_sides():
+    rng = np.random.default_rng(4)
+    v = np.array([1.0, 1.9, 2.0, 0.036, 7.2]) / 9e6
+    W = []
+    for i in range(30):
+        X = np.zeros((3, 5))
+        X[0] = [rng.uniform(1e4, 5e4), rng.uniform(0, 8e5), rng.uniform(4e5, 2e6), rng.uniform(1e7, 6e7), 0]
+        X[0, 4] = rng.uniform(1e5, 5e5)
+        plan = "team/x" if i % 3 == 0 else fit_log.REFERENCE_PLAN
+        bf = (1.24 if plan == "team/x" else 1.0) * (0.8 if i >= 18 else 1.0)
+        W.append(dict(acct=f"a{i // 5}", plan=plan, start=1000.0 * i, dp=100.0 * float(X[0] @ v) / bf, X=X))
+
+    f = fit_log.fit(W, step=18_000.0)
+    assert f["step"] == pytest.approx(0.8, rel=0.02)
+    assert f["plans"]["team/x"] == pytest.approx(1.24, rel=0.02)
+    assert f["read"] == pytest.approx(0.036, rel=0.05) and f["rms"] < 0.1
+    assert np.isnan(fit_log.fit(W, step=50_000.0)["step"]) and np.isnan(fit_log.fit(W)["step"])

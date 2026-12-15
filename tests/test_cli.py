@@ -1,7 +1,9 @@
+import datetime as dt
+
 import pytest
 from conftest import T0, assistant, write_jsonl
 
-from cc_compact_tuning import cli, replay, store
+from cc_compact_tuning import cli, fit_log, replay, store
 
 
 def test_collect_reads_its_paths_from_the_environment(tmp_path, monkeypatch, capsys):
@@ -33,3 +35,13 @@ def test_replay_idle_threshold_follows_claude_code(monkeypatch, arg, idle):
     monkeypatch.setenv("CC_TUNING_DATA_DIR", "/nonexistent")
     cli.main(["replay", "--idle-threshold", arg])
     assert seen["idle"] == idle
+
+
+def test_fit_log_step_is_local_midnight_of_the_date(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(fit_log, "report", lambda *a: seen.update(step=a[-1]))
+    monkeypatch.setenv("CC_TUNING_DATA_DIR", "/nonexistent")
+    cli.main(["fit-log", "--step", "2026-12-11"])
+    assert seen["step"] == dt.datetime(2026, 12, 11).timestamp()
+    cli.main(["fit-log"])
+    assert seen["step"] is None

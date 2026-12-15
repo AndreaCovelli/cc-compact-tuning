@@ -21,8 +21,14 @@ pooled 5h rise over the pooled 7d rise, bootstrapped by 7d account. Both limits 
 so attribution and unexplained jumps don't matter here; the 7d value is logged in whole percent,
 so only the pooled ratio is reliable, not a single window's.
 
+To tell whether a budget changed at a date, `--step DATE` refits with one more free factor: the
+budget of windows starting on or after DATE (local midnight) relative to those before, shared by all
+plans and fitted with the same weights and plan factors, bootstrapped by 7d account like the rest. It
+also prints the weekly ratio before and from DATE. A factor below 1 means a smaller 5-hour budget.
+
     cc-compact-tuning fit-log [LOG]       fit from the log (default: the status line's, plus
                                           what collect has saved of it)
+    cc-compact-tuning fit-log --step DATE also fit a budget step at DATE (YYYY-MM-DD)
     cc-compact-tuning fit-log --synthetic check the fit on a log made from known weights
 """
 
@@ -127,9 +133,9 @@ def log_windows(
     min_dp: float = 15.0,
     plans: dict[str, str] | None = None,
 ) -> tuple[list[dict], float, int]:
-    """Build whole-window (reset5, acct7) observations with raw per-model token matrices and the
-    account's plan (from `plans`, default REFERENCE_PLAN); also return the unattributed token share
-    in overlaps and the windows skipped for a jump."""
+    """Build whole-window (reset5, acct7) observations with raw per-model token matrices, the
+    account's plan (from `plans`, default REFERENCE_PLAN) and the window's start; also return the
+    unattributed token share in overlaps and the windows skipped for a jump."""
     timeline = session_timeline(rows)
     by_win: dict[tuple[int, str], list[tuple[float, float, str]]] = collections.defaultdict(list)
     for t, sess8, _, pct5, r5, _, a7 in rows:
@@ -199,14 +205,16 @@ def log_windows(
 
         if X.sum() <= 0:
             continue
-        win_list.append(dict(acct=a7, plan=(plans or {}).get(a7, REFERENCE_PLAN), dp=dp, X=X))
+        win_list.append(
+            dict(acct=a7, plan=(plans or {}).get(a7, REFERENCE_PLAN), start=float(r5 - LENGTH), dp=dp, X=X)
+        )
 
     tot_api = tot_mine_api + tot_unattr_api
     unattr_share = tot_unattr_api / tot_api if tot_api > 0 else 0.0
     return win_list, unattr_share, n_jumps
 
 
-def fit(W: list[dict], free_cw5: bool = True, fable_mode: str = "free") -> dict:
+def fit(W: list[dict], free_cw5: bool = True, fable_mode: str = "free", step: float | None = None) -> dict:
     """Fit Opus weights (normalized to cw1 = 2), Sonnet factor, and Fable weights from `W`.
 
     `fable_mode`:
@@ -215,7 +223,9 @@ def fit(W: list[dict], free_cw5: bool = True, fable_mode: str = "free") -> dict:
       - "free": independent Fable (write, read, output) weights (downgraded to "flat" if <3 Fable windows)
 
     Windows on a plan other than the reference (REFERENCE_PLAN, else the most common one) divide
-    their predicted share by a free budget factor for that plan, returned in `plans`.
+    their predicted share by a free budget factor for that plan, returned in `plans`. With `step`,
+    windows starting at or after it also divide by a free factor shared by all plans, returned in
+    `step` (NaN unless there are windows on both sides).
     """
     dp = np.array([w["dp"] for w in W], float)
     D = np.array([w["X"] for w in W], float)
@@ -231,6 +241,8 @@ def fit(W: list[dict], free_cw5: bool = True, fable_mode: str = "free") -> dict:
     ref_plan = REFERENCE_PLAN if REFERENCE_PLAN in present else max(present, key=plan_of.count)
     other_plans = [p for p in present if p != ref_plan]
     plan_idx = np.array([other_plans.index(p) + 1 if p != ref_plan else 0 for p in plan_of], int)
+    after = np.array([step is not None and w["start"] >= step for w in W], bool)
+    has_step = bool(after.any() and not after.all())
 
     tie_in = np.array([0.5, 0.0, 1.0, 0.0, 0.0])  # inp tied to cw1
 
@@ -262,7 +274,9 @@ def fit(W: list[dict], free_cw5: bool = True, fable_mode: str = "free") -> dict:
         return v, s, float(np.exp(q[idx]))
 
     def res(q):
-        bf = np.exp(np.concatenate([[0.0], q[n_q:]]))[plan_idx]
+        bf = np.exp(np.concatenate([[0.0], q[n_q : n_q + len(other_plans)]]))[plan_idx]
+        if has_step:
+            bf = bf * np.where(after, np.exp(q[-1]), 1.0)
         v, s, fab = unpack(q[:n_q])
         base = A + (s * 0.5 * B if has_son else 0.0)
         if not has_fab:
@@ -300,6 +314,10 @@ def fit(W: list[dict], free_cw5: bool = True, fable_mode: str = "free") -> dict:
     q0.extend([0.0] * len(other_plans))
     lo_b.extend([LOG_F_BOUNDS[0]] * len(other_plans))
     hi_b.extend([LOG_F_BOUNDS[1]] * len(other_plans))
+    if has_step:
+        q0.append(0.0)
+        lo_b.append(LOG_F_BOUNDS[0])
+        hi_b.append(LOG_F_BOUNDS[1])
 
     r = least_squares(res, q0, bounds=(lo_b, hi_b), loss="soft_l1", f_scale=1.0)
     v, s, fab = unpack(r.x[:n_q])
@@ -317,7 +335,10 @@ def fit(W: list[dict], free_cw5: bool = True, fable_mode: str = "free") -> dict:
         sonnet=s if has_son else float("nan"),
         fable_mode=eff_mode,
         ref_plan=ref_plan,
-        plans={p: float(np.exp(x)) for p, x in zip(other_plans, r.x[n_q:], strict=True)},
+        plans={
+            p: float(np.exp(x)) for p, x in zip(other_plans, r.x[n_q : n_q + len(other_plans)], strict=True)
+        },
+        step=float(np.exp(r.x[-1])) if has_step else float("nan"),
         rms=float(np.sqrt(np.mean(raw_err**2))),
         med_abs=float(np.median(np.abs(raw_err))),
     )
@@ -426,8 +447,10 @@ def report(
     log: Path,
     synthetic_log: bool = False,
     plan_overrides: dict[str, str] | None = None,
+    step: float | None = None,
 ) -> None:
-    """Fit whole windows from the rate-limit log, bootstrap by 7d account, and save `bootstrap_log.npz`."""
+    """Fit whole windows from the rate-limit log, bootstrap by 7d account, and save `bootstrap_log.npz`;
+    with `step`, also fit and bootstrap a budget step there."""
     if synthetic_log:
         rows, S_syn, plans = synthetic(S)
         w = SYNTHETIC_W
@@ -510,24 +533,56 @@ def report(
             + f" ({len(xs)} resamples with both plans)"
         )
 
+    if step is not None:
+        _report_step(W, step, f_free["ref_plan"])
+
     if not synthetic_log:
-        ws_all = weekly_windows(rows)
-        for p_ in sorted({plans.get(a7, REFERENCE_PLAN) for a7, _, _ in ws_all}):
-            ws = [x for x in ws_all if plans.get(x[0], REFERENCE_PLAN) == p_]
-            if len(ws) < 3:
-                continue
-            wr = weekly_ratio(ws)
-            acc = sorted(wr["by_acct"].values())
-            print(
-                f"\nweekly limit ({p_}): 1% of 7d = {wr['ratio']:.2f}% of 5h "
-                f"(10/50/90%: {' / '.join(f'{x:.2f}' for x in wr['q'])}; {wr['n']} windows, "
-                f"{len(acc)} 7d accounts {acc[0]:.2f}-{acc[-1]:.2f}); "
-                f"a full 5h window = {100 / wr['ratio']:.1f}% of 7d"
-            )
+        periods = [("", rows)]
+        if step is not None:
+            periods += [
+                (f", before {local(step)}", [x for x in rows if x[4] - LENGTH < step]),
+                (f", from {local(step)}", [x for x in rows if x[4] - LENGTH >= step]),
+            ]
+        for when, p_rows in periods:
+            for p_ in sorted({plans.get(x[6], REFERENCE_PLAN) for x in p_rows}):
+                ws = [x for x in weekly_windows(p_rows) if plans.get(x[0], REFERENCE_PLAN) == p_]
+                if len(ws) < 3:
+                    continue
+                wr = weekly_ratio(ws)
+                acc = sorted(wr["by_acct"].values())
+                print(
+                    f"\nweekly limit ({p_}{when}): 1% of 7d = {wr['ratio']:.2f}% of 5h "
+                    f"(10/50/90%: {' / '.join(f'{x:.2f}' for x in wr['q'])}; {wr['n']} windows, "
+                    f"{len(acc)} 7d accounts {acc[0]:.2f}-{acc[-1]:.2f}); "
+                    f"a full 5h window = {100 / wr['ratio']:.1f}% of 7d"
+                )
 
     data_dir.mkdir(parents=True, exist_ok=True)
     np.savez(
         data_dir / "bootstrap_log.npz",
         opus_w=B[:, :3],
         fable_w=B[~np.isnan(B[:, 7])][:, [0, 7, 8]],  # cw5 and Fable's own read and output
+    )
+
+
+def _report_step(W: list[dict], step: float, ref_plan: str) -> None:
+    """Fit and bootstrap (by 7d account) the budget of windows starting at or after `step`."""
+    n_after = sum(w["start"] >= step for w in W)
+    print(f"\nbudget step at {local(step)}: {len(W) - n_after} windows before, {n_after} from then")
+    if n_after in (0, len(W)):
+        print("  needs windows on both sides")
+        return
+    g = fit(W, free_cw5=True, fable_mode="free", step=step)
+    _show_fit("free Fable + budget step", g)
+    rng = np.random.default_rng(0)
+    accts = [w["acct"] for w in W]
+    xs = []
+    for _ in range(500):
+        h = fit([W[i] for i in resample_clusters(rng, accts)], free_cw5=True, fable_mode="free", step=step)
+        if h["ref_plan"] == ref_plan and not np.isnan(h["step"]):
+            xs.append(h["step"])
+    q = np.percentile(xs, [10, 50, 90]) if xs else (float("nan"),) * 3
+    print(
+        f"  budget from {local(step)} / before: {g['step']:.3f} "
+        f"(10/50/90%: {' / '.join(f'{x:.3f}' for x in q)}; {len(xs)} resamples with both sides)"
     )
