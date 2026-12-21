@@ -38,7 +38,7 @@ def test_late_first_request_is_flagged():
 def test_sonnet_and_fable_go_in_their_own_rows():
     st = store_with([request(60, "claude-sonnet-5-5", out=10), request(120, "claude-fable-5-2", out=10)])
     (w,) = windows.build(st)
-    assert list(w["X"][:, 4]) == [0, 5, 20]
+    assert list(w["X"][:, 4]) == [0, 5, 20, 0, 0]
 
 
 def several(n, fable_out):
@@ -60,6 +60,19 @@ def test_fable_windows_are_flagged_until_there_are_enough():
     assert all(w["flags"] == ["50% Fable: factor needs 3 such windows, 2 so far"] for w in ws)
     assert not any(w["flags"] for w in windows.build(several(3, fable_out=50)))
     assert not any(w["flags"] for w in windows.build(several(1, fable_out=5)))  # under 10%
+
+
+def test_5_6_models_go_in_their_own_rows_and_are_flagged_until_there_are_enough():
+    def store_56(n):
+        st = several(n, fable_out=0)
+        for k in range(n):
+            st["requests"][f"n{k}"] = request(k * 5 * H + 180, "claude-sonnet-5-6", out=100)
+        return st
+
+    ws = windows.build(store_56(2))
+    assert all(list(w["X"][:, 4]) == [100, 0, 0, 0, 50] for w in ws)
+    assert all(w["flags"] == ["33% Sonnet 5.6: factor needs 3 such windows, 2 so far"] for w in ws)
+    assert not any(w["flags"] for w in windows.build(store_56(3)))
 
 
 def test_overlapping_windows_of_two_accounts_are_flagged():

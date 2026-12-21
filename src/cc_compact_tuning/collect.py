@@ -9,6 +9,10 @@ preserved across streaming updates. The status line's rate-limit log, which it c
 A compaction is marked `idle` when the transcript's next line is Claude Code's "Compacted while idle"
 notice. Compactions collected before this flag existed have no `idle` key; `replay` classifies those
 by the time since the session's previous request.
+
+A resumed session's file starts with a copy of the last compaction, under the same uuid. The
+compaction stays with the session that made it: a file replaces a stored record only when the last
+request before the compaction is the file's own.
 """
 
 import datetime as dt
@@ -18,6 +22,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from .store import Store
+from .windows import log_fields
 
 IDLE_NOTICE = "Compacted while idle"
 # Substrings of the transcript lines scan parses; other lines are skipped unparsed.
@@ -79,6 +84,7 @@ def scan(path: Path, root: Path, store: Store) -> None:
     agent = parts[-1].removesuffix(".jsonl") if "subagents" in parts else None
     R, C, H = store["requests"], store["compactions"], store["hits"]
     last = None  # uuid of the file's latest compaction, which an idle notice follows
+    own = False  # whether the file's latest request belongs to this thread, not copied from another
     with open(path, errors="ignore") as f:
         for line in f:
             if not any(k in line for k in MARKERS):
@@ -101,6 +107,8 @@ def scan(path: Path, root: Path, store: Store) -> None:
             if d.get("subtype") == "compact_boundary":
                 md = d.get("compactMetadata") or {}
                 last = d["uuid"]
+                if last in C and not own:
+                    continue
                 C[last] = dict(
                     t=ts(d["timestamp"]),
                     session=session,
@@ -150,6 +158,7 @@ def scan(path: Path, root: Path, store: Store) -> None:
                     r = dict(old)
                 r |= dict(t=t, t_end=t_end, session=old["session"], agent=old["agent"], side=old["side"])
             R[mid] = r
+            own = (r["session"], r["agent"]) == (session, agent)
 
 
 def merge_rate_log(path: Path, store: Store) -> None:
@@ -159,7 +168,7 @@ def merge_rate_log(path: Path, store: Store) -> None:
         next(f, None)
         for line in f:
             line = line.rstrip("\n")
-            if line.count("\t") in (6, 7):  # the plan column was added later
+            if len(log_fields(line)) in (7, 8):  # the plan column was added later
                 store["rate_limits"][line] = 1  # the line is its own key
 
 

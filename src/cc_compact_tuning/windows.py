@@ -9,9 +9,10 @@ windows keep all requests in the time span so unlogged headless (`claude -p`) ru
 
 A window is flagged when the transcripts cannot explain when it started (its account was used more
 than 10 minutes before the first logged request), when two unattributed windows overlap, when a
-multi-account window has too many unattributed tokens (>5%), when a large share of Fable
-appears in fewer than MIN_FABLE_WINDOWS clean windows, or when its account is on another plan than
-REFERENCE_PLAN (plans have different budgets, and `fit` fits one).
+multi-account window has too many unattributed tokens (>5%), when a large share of a model with a
+factor of its own (Fable, Opus 5.6 or Sonnet 5.6) appears in fewer than MIN_FABLE_WINDOWS clean
+windows, or when its account is on another plan than REFERENCE_PLAN (plans have different budgets,
+and `fit` fits one).
 
 A 7d account's plan is the one most of its log lines carry (the status line logs the plan of the
 latest login, which sessions started before a switch don't use), overridden by the user's plan map
@@ -28,7 +29,7 @@ from typing import Any
 
 import numpy as np
 
-from .pricing import API_W, CATS, MODELS, local, model_factor, row
+from .pricing import API_W, CATS, MODELS, OPUS_56, ROW_MODELS, SONNET_56, local, model_factor, row
 from .store import Store
 
 LENGTH = 5 * 3600  # a 5-hour window
@@ -38,14 +39,17 @@ WEEK = 7 * 86400
 Row = tuple[float, str, str, float, int, float, str]
 REFERENCE_PLAN = "pro/default_claude_ai"  # subscriptionType/rateLimitTier; budgets are relative to it
 SLACK = 600
-FABLE_SHARE = 0.1  # a window with at least this share of Fable (at API prices) identifies it
+# A window with at least this share of Fable (at API prices) identifies its factor, once there are
+# MIN_FABLE_WINDOWS of them. The same thresholds hold for the 5.6 models.
+FABLE_SHARE = 0.1
 MIN_FABLE_WINDOWS = 3
+FACTOR_ROWS = {2: "Fable", OPUS_56: "Opus 5.6", SONNET_56: "Sonnet 5.6"}  # token rows guarded that way
 UNATTR_SHARE_LIMIT = 0.05
 JUMP_MIN_DP = 8.0  # a log jump at least this many points ...
 JUMP_MIN_API_PER_PP = 25e3  # ... with fewer API-weighted tokens per point is external usage
 
 
-def _fields(line: str) -> list[str]:
+def log_fields(line: str) -> list[str]:
     """Columns of a rate-limit log line. A power cut can leave NULs (and a partial line before
     them) where unflushed lines were, and the next line is appended after them, so only the text
     after the last NUL is a line."""
@@ -56,7 +60,7 @@ def parse_rate_log(lines: Iterable[str]) -> list[Row]:
     """Parse rate-limit TSV lines into sorted rows; lines without pct5, reset5 or acct7 are dropped."""
     rows = []
     for line in lines:
-        p = _fields(line)
+        p = log_fields(line)
         if len(p) < 7 or p[0] == "time" or not p[3] or not p[4] or not p[6]:
             continue
         try:
@@ -76,7 +80,7 @@ def account_plans(lines: Iterable[str], overrides: dict[str, str] | None = None)
     """Plan of each 7d account: `overrides` first, else the plan most of its log lines carry."""
     votes: dict[str, collections.Counter[str]] = collections.defaultdict(collections.Counter)
     for line in lines:
-        p = _fields(line)
+        p = log_fields(line)
         if len(p) > 7 and p[0] != "time" and p[6] and p[7]:
             votes[p[6]][p[7]] += 1
     return {a: c.most_common(1)[0][0] for a, c in votes.items()} | (overrides or {})
@@ -149,8 +153,8 @@ def has_unexplained_jump(
 
 
 def tokens(reqs: list[dict[str, Any]]) -> np.ndarray:
-    """Opus-equivalent tokens per category at API prices; rows [Opus and Haiku], [Sonnet], [Fable]."""
-    X = np.zeros((3, 5))
+    """Opus-equivalent tokens per category at API prices; one row per `pricing.row`."""
+    X = np.zeros((len(ROW_MODELS), 5))
     for r in reqs:
         f = model_factor(r)
         X[row(r)] += [r[c] * f[k] for k, c in enumerate(CATS)]
@@ -162,10 +166,15 @@ def api_total(reqs: list[dict[str, Any]]) -> float:
     return float(tokens(reqs).sum(0) @ API_W)
 
 
+def row_share(X: np.ndarray, k: int) -> float:
+    """Share of row `k` in a matrix of Opus-equivalent tokens, at API prices."""
+    tot = float(X.sum(0) @ API_W)
+    return float(X[k] @ API_W / tot) if tot > 0 else 0.0
+
+
 def fable_share(X: np.ndarray) -> float:
     """Fable's share of a token matrix at API prices."""
-    tot = float(X.sum(0) @ API_W)
-    return float(X[2] @ API_W / tot) if tot > 0 else 0.0
+    return row_share(X, 2)
 
 
 def rising[E: tuple](evs: Iterable[E]) -> list[E]:
@@ -303,12 +312,20 @@ def build(store: Store, plan_overrides: dict[str, str] | None = None) -> list[di
                 continue
             if a["eff"] < b["hit"] and b["eff"] < a["hit"]:
                 a["flags"].append(f"overlaps the window to {b['label']}: two accounts in use")
-    fable = [w for w in out if w["fable"] >= FABLE_SHARE and not w["flags"]]
-    if len(fable) < MIN_FABLE_WINDOWS:
-        for w in fable:
-            w["flags"].append(
-                f"{w['fable']:.0%} Fable: factor needs {MIN_FABLE_WINDOWS} such windows, {len(fable)} so far"
-            )
+    # Flagging one model's windows can leave another with too few clean ones: repeat until none is.
+    again = True
+    while again:
+        again = False
+        for k, name in FACTOR_ROWS.items():
+            ws = [w for w in out if row_share(w["X"], k) >= FABLE_SHARE and not w["flags"]]
+            if len(ws) >= MIN_FABLE_WINDOWS:
+                continue
+            for w in ws:
+                again = True
+                w["flags"].append(
+                    f"{row_share(w['X'], k):.0%} {name}: factor needs {MIN_FABLE_WINDOWS} such windows,"
+                    f" {len(ws)} so far"
+                )
     return out
 
 
@@ -320,6 +337,11 @@ def report(store: Store, plan_overrides: dict[str, str] | None = None) -> None:
             f"{w['label']}  from {local(w['eff'])[-5:]} n={w['n']:4d} c={w['compactions']}{tag}",
             " ".join(f"{c}={x / 1e6:5.2f}M" for c, x in zip(CATS[1:], X[1:], strict=True)),
             f"sonnet={w['X'][1] @ API_W / 1e6:4.1f}M fable={w['X'][2] @ API_W / 1e6:4.1f}M",
+            *(
+                f"{FACTOR_ROWS[k]}={w['X'][k] @ API_W / 1e6:4.1f}M"
+                for k in (OPUS_56, SONNET_56)
+                if w["X"][k].any()
+            ),
             f"API={X @ API_W / 1e6:5.1f}M",
             "; ".join(w["flags"]),
         )

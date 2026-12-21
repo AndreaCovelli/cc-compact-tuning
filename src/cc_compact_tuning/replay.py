@@ -1,6 +1,6 @@
 """Measure what a compaction costs and replay the threads of one model (Opus, Sonnet, Haiku or
-Fable) since the switch to a 200K window at other trigger points: main-thread sessions and subagent
-threads, each compacting on its own context.
+Fable; 5.5 and 5.6 are separate models) since the switch to a 200K window at other trigger points:
+main-thread sessions and subagent threads, each compacting on its own context.
 
 The summary request that writes a compaction is not in the transcript; the session's cost-state
 record counts it, so per-session cost-state minus transcript totals gives its tokens. Subagents
@@ -24,7 +24,9 @@ Tokens are weighed either with per-model fitted weights from `fit-log` (when ava
 `FITTED_MODEL_W`, e.g. Fable) or at the model's API price ratios to Opus (Haiku costs 5x above a
 100K prompt), times its fitted factor in `FITTED_FACTOR` (Sonnet), followed by Opus usage weights
 (`FITTED_W`); the API comparison uses the API ratios alone. A model with fewer than MIN_COMPACTIONS
-measured compactions is replayed on the Opus sessions instead.
+measured compactions is replayed on the Opus sessions instead. Opus 5.6 and Sonnet 5.6 use their 5.5
+version's fitted weights until they have their own, and its sessions, if it has enough compactions,
+before Opus's.
 
 Idle compaction: about an hour after a session's last request, while the 1-hour cache is still warm,
 Claude Code compacts an open session whose context has reached its idle threshold, so the next
@@ -54,14 +56,14 @@ from pathlib import Path
 
 import numpy as np
 
-from .pricing import API_W, LONG_PROMPT, MODELS, PRICES, ctx, price_ratio
+from .pricing import API_W, LONG_PROMPT, MODELS, PREVIOUS, PRICES, ctx, price_ratio
 from .store import Store
 from .windows import WEEK
 
 SWITCH = dt.datetime(2026, 10, 27, 6, 41, 1, tzinfo=dt.UTC).timestamp()
 OPUS = MODELS["opus"]
 SYSTEM = 14.3e3  # system prompt + tools: what a cold resume after compaction still reads
-NAMES = {m: k.capitalize() for k, m in MODELS.items()}
+NAMES = {m: k.replace("-", " ").capitalize() for k, m in MODELS.items()}
 MIN_COMPACTIONS = 10  # measured compactions a model needs for its own sessions to be replayed
 IDLE_AFTER = 53 * 60  # idle time after which Claude Code compacts an open session (seen at 54-55 min)
 IDLE_WINDOW = (50 * 60, 60 * 60)  # a compaction this long after the previous request, without a flag, is idle
@@ -413,8 +415,9 @@ def idle_label(t):
 
 def workload(S: Store, model: str = OPUS):
     """The model whose sessions are replayed for `model`, with its compaction measurements: the
-    model itself, or Opus when it has fewer than MIN_COMPACTIONS measured compactions."""
-    for m in dict.fromkeys((model, OPUS)):
+    model itself, or its previous version, then Opus, when it has fewer than MIN_COMPACTIONS measured
+    compactions."""
+    for m in dict.fromkeys((model, PREVIOUS.get(model, OPUS), OPUS)):
         M = measure(S, m)
         if M is not None:
             return m, M
@@ -448,7 +451,7 @@ def report(
     name, src = NAMES[model], NAMES[source]
     if source != model:
         print(
-            f"{name}: fewer than {MIN_COMPACTIONS} measured auto compactions of its own, so the Opus"
+            f"{name}: fewer than {MIN_COMPACTIONS} measured auto compactions of its own, so the {src}"
             f" sessions are replayed as if they ran on {name}\n"
         )
     print(
@@ -483,7 +486,10 @@ def report(
             f" {len(sm['post_s'])} threads with their own (shrunk) value"
         )
     use_model_w = fitted is None and model in FITTED_MODEL_W
-    factor = FITTED_FACTOR.get(model, 1.0) if fitted is None and not use_model_w else 1.0
+    borrowed = fitted is None and model in PREVIOUS and model not in FITTED_FACTOR and not use_model_w
+    factor = 1.0
+    if fitted is None and not use_model_w:
+        factor = FITTED_FACTOR.get(PREVIOUS[model] if borrowed else model, 1.0)
     fitted_w = list(FITTED_MODEL_W[model] if use_model_w else (FITTED_W if fitted is None else fitted))
 
     main_, side, comps = sessions(S, source)
@@ -520,6 +526,12 @@ def report(
             )
     elif use_model_w:
         print(f"fitted weights are per {name} token from fit-log (API comparison still uses {name} ratios)")
+
+    if borrowed:
+        print(
+            f"note: {name} has no fitted weights of its own yet; the fitted scenario borrows"
+            f" {NAMES[PREVIOUS[model]]} 5.5's"
+        )
 
     actual = [
         (r["inp"], r["cw5"] + r["cw1"], r["cr"], r["out"], is_sub(k)) for k, rs in main_.items() for r in rs

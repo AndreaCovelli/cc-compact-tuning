@@ -11,7 +11,7 @@ def windows(rng, n, sonnet=1.5, fable=None):
     """Windows that each used exactly one budget, with Fable in every other one if `fable`."""
     ws = []
     for i in range(n):
-        X = np.zeros((3, 5))
+        X = np.zeros((5, 5))
         X[0] = [5e3, 0, rng.uniform(1e6, 3e6), rng.uniform(2e7, 6e7), rng.uniform(2e5, 6e5)]
         X[1] = [0, 0, rng.uniform(0, 3e5), rng.uniform(0, 5e6), rng.uniform(0, 1e5)]
         if fable and i % 2:
@@ -39,6 +39,31 @@ def test_fable_factor_is_fitted_once_windows_use_fable():
     assert f["free_fable"]
     assert f["fable"] == pytest.approx(2.3, rel=1e-3)
     assert fit.rel(f)[1] == pytest.approx(0.03, rel=1e-3)
+
+
+def test_5_6_factors_are_fitted_once_three_windows_use_the_model():
+    ws = windows(np.random.default_rng(6), 14)
+    for w in ws[:3]:
+        w["X"][3] = 0.5 * w["X"][0]  # Opus 5.6 tokens that count 1.4x
+        w["X"] = w["X"] / (fit.design(w, 1.5, 1, {3: 1.4}) @ TRUE)
+    f = fit.fit(ws)
+    assert set(f["new"]) == {3} and f["new"][3] == pytest.approx(1.4, rel=1e-3)
+    assert fit.rel(f)[1] == pytest.approx(0.03, rel=1e-3)
+    assert fit.fit(ws[1:])["new"] == {}  # two windows are not enough: counted as 5.5
+    assert fit.loo(ws[:3] + ws)[0] == pytest.approx(0.0, abs=1e-2)
+
+
+def test_report_without_bootstrap_leaves_the_saved_one_alone(monkeypatch, tmp_path, capsys):
+    ws = windows(np.random.default_rng(7), 12, fable=2.0)
+    for i, w in enumerate(ws):
+        w |= dict(hit=1e6 * i, flags=[], label=f"w{i}", compaction_events=[])
+    monkeypatch.setattr(fit, "build", lambda *a: ws)
+    fit.report(store.empty(), tmp_path, 0)
+    out = capsys.readouterr().out
+    assert "bootstrap" not in out and "per-window share" in out
+    assert not list(tmp_path.iterdir())
+    fit.report(store.empty(), tmp_path, 3)
+    assert np.load(tmp_path / "bootstrap.npy").shape == (3, 7)
 
 
 def test_fixed_sonnet_is_its_api_price():
@@ -91,7 +116,7 @@ def test_with_summaries_adds_measured_compaction_tokens():
             }
         )
     w = dict(
-        X=np.zeros((3, 5)),
+        X=np.zeros((5, 5)),
         fable=0.0,
         compaction_events=[
             dict(t=replay.SWITCH + 270, session="s0", agent=None, pre=160e3, model=replay.OPUS)

@@ -482,3 +482,23 @@ def test_report_bootstrap_clusters_subagent_threads_with_parent_session(monkeypa
     assert kinds["main"] != kinds["subagent"]
     m = re.search(r"optimum trigger 10/50/90% = (\w+) / (\w+) / (\w+)", out)
     assert m and len(set(m.groups())) == 1
+
+
+def test_5_6_replays_apart_from_5_5_and_borrows_its_weights_until_fitted(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(replay, "MIN_COMPACTIONS", 3)
+    new = "claude-sonnet-5-6"
+    S = compacting_store(SONNET)
+    assert replay.workload(S, new)[0] == SONNET  # no sessions of its own: its 5.5 version's
+    monkeypatch.setitem(replay.FITTED_FACTOR, SONNET, 1.5)
+    replay.report(S, tmp_path, model=new)
+    out = capsys.readouterr().out
+    assert "so the Sonnet sessions are replayed as if they ran on Sonnet 5.6" in out
+    assert "Sonnet 5.6 has no fitted weights of its own yet" in out and "fitted: x1.50" in out
+
+    own = compacting_store(new)
+    assert replay.workload(own, new)[0] == new
+    assert replay.sessions(own, SONNET)[0] == {}
+    monkeypatch.setitem(replay.FITTED_FACTOR, new, 1.2)
+    replay.report(own, tmp_path, model=new)
+    out = capsys.readouterr().out
+    assert "no fitted weights" not in out and "fitted: x1.20" in out

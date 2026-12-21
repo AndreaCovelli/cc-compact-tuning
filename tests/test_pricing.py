@@ -1,7 +1,7 @@
 import pytest
 from conftest import request
 
-from cc_compact_tuning.pricing import model_factor
+from cc_compact_tuning.pricing import model_factor, row
 
 
 def test_opus_is_the_unit():
@@ -11,6 +11,12 @@ def test_opus_is_the_unit():
 def test_other_models_at_their_list_price_ratio():
     assert model_factor(request(0, "claude-sonnet-5-5")) == [0.5] * 5
     assert model_factor(request(0, "claude-fable-5-2")) == [2.0, 2.0, 2.0, 1.0, 2.0]  # same read price
+
+
+def test_5_6_models_cost_what_5_5_does_but_count_in_their_own_rows():
+    models = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-5-6", "claude-sonnet-5-6")
+    assert [model_factor(request(0, m))[0] for m in models] == [1.0, 0.5, 1.0, 0.5]
+    assert [row(request(0, m)) for m in models] == [0, 1, 3, 4]
 
 
 def test_haiku_long_prompts_use_the_long_rate():

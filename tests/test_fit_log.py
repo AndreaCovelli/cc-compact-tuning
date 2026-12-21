@@ -128,8 +128,8 @@ def test_single_account_log_window_preserves_headless_requests(empty_store):
 
 def test_fit_marks_missing_models_as_nan_not_one():
     W = [
-        dict(dp=50.0, X=np.array([[0, 0, 2e6, 20e6, 2e5], [0, 0, 0, 0, 0], [0, 0, 0, 0, 0]])),
-        dict(dp=60.0, X=np.array([[0, 0, 2.4e6, 24e6, 2.4e5], [0, 0, 0, 0, 0], [0, 0, 0, 0, 0]])),
+        dict(dp=50.0, X=np.array([[0, 0, 2e6, 20e6, 2e5], *[[0] * 5] * 4])),
+        dict(dp=60.0, X=np.array([[0, 0, 2.4e6, 24e6, 2.4e5], *[[0] * 5] * 4])),
     ]
     f = fit_log.fit(W)
     assert np.isnan(f["sonnet"]) and np.isnan(f["fable"]) and np.isnan(f["fable_read"])
@@ -148,7 +148,7 @@ def test_log_windows_skips_unexplained_jump(empty_store):
     assert W == [] and jumps == 1
 
 
-def test_synthetic_generates_clean_two_account_store(empty_store):
+def _fill_hit_windows(empty_store):
     rng = np.random.default_rng(9)
     for k in range(12):
         t0 = 50_000.0 * (k + 1)
@@ -165,6 +165,10 @@ def test_synthetic_generates_clean_two_account_store(empty_store):
         empty_store["hits"][f"h{k}"] = dict(
             t=t0 + 1000.0, kind="5h", reset=t0 + 18_000.0, text="", session=f"orig-{k}"
         )
+
+
+def test_synthetic_generates_clean_two_account_store(empty_store):
+    _fill_hit_windows(empty_store)
     rows, S_syn, plans = fit_log.synthetic(empty_store)
     W, _, _ = fit_log.log_windows(rows, S_syn, add_summaries=False, min_dp=10.0, plans=plans)
     assert len(W) == 12 and len({w["acct"] for w in W}) == 2
@@ -205,7 +209,7 @@ def test_fit_recovers_budget_step_and_skips_it_without_windows_on_both_sides():
     v = np.array([1.0, 1.9, 2.0, 0.036, 7.2]) / 9e6
     W = []
     for i in range(30):
-        X = np.zeros((3, 5))
+        X = np.zeros((5, 5))
         X[0] = [rng.uniform(1e4, 5e4), rng.uniform(0, 8e5), rng.uniform(4e5, 2e6), rng.uniform(1e7, 6e7), 0]
         X[0, 4] = rng.uniform(1e5, 5e5)
         plan = "team/x" if i % 3 == 0 else fit_log.REFERENCE_PLAN
@@ -217,3 +221,41 @@ def test_fit_recovers_budget_step_and_skips_it_without_windows_on_both_sides():
     assert f["plans"]["team/x"] == pytest.approx(1.24, rel=0.02)
     assert f["read"] == pytest.approx(0.036, rel=0.05) and f["rms"] < 0.1
     assert np.isnan(fit_log.fit(W, step=50_000.0)["step"]) and np.isnan(fit_log.fit(W)["step"])
+
+
+def test_a_synthetic_run_does_not_replace_the_saved_bootstrap(monkeypatch, tmp_path, empty_store, capsys):
+    fits, real = {}, fit_log.fit  # two accounts give few distinct resamples: fit each once
+
+    def cached(W, **kw):
+        key = (*map(id, W), *kw.items())
+        if key not in fits:
+            fits[key] = real(W, **kw)
+        return fits[key]
+
+    monkeypatch.setattr(fit_log, "fit", cached)
+    _fill_hit_windows(empty_store)
+    empty_store["requests"]["new"] = request(50_060.0, "claude-sonnet-5-6", out=10)  # 5.6 has a weight too
+    saved = tmp_path / "bootstrap_log.npz"
+    saved.write_bytes(b"real")
+    fit_log.report(empty_store, tmp_path, tmp_path / "missing.tsv", synthetic_log=True)
+    assert "bootstrap 10/50/90%" in capsys.readouterr().out
+    assert saved.read_bytes() == b"real"
+
+
+def test_fit_gives_5_6_its_own_factor_once_three_windows_use_it():
+    rng = np.random.default_rng(8)
+    v = np.array([1.0, 1.9, 2.0, 0.036, 7.2]) / 9e6
+    W = []
+    for i in range(20):
+        X = np.zeros((5, 5))
+        for k in (0, 1, 3, 4):
+            X[k] = rng.uniform(0.2, 1, 5) * [5e4, 8e5, 2e6, 6e7, 5e5]
+        if i >= 6:
+            X[3:] = 0
+        used = X[0] + 1.3 * X[3] + 0.5 * 1.6 * (X[1] + 0.8 * X[4])
+        W.append(dict(acct=f"a{i // 5}", start=1000.0 * i, dp=100.0 * float(used @ v), X=X))
+    f = fit_log.fit(W, step=10_000.0)
+    assert f["new"] == pytest.approx({3: 1.3, 4: 0.8}, rel=0.02)
+    assert f["sonnet"] == pytest.approx(1.6, rel=0.02) and f["step"] == pytest.approx(1.0, rel=0.01)
+    assert fit_log.fit(W[4:])["new"] == {}
+    assert fit_log.without_unfitted(W) == W and fit_log.without_unfitted(W[4:]) == W[6:]

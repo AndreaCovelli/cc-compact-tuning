@@ -15,6 +15,10 @@ Plans have different budgets (a Team Standard seat's is larger than Pro's). Each
 budget factor relative to it, fitted with the shared weights; the weights stay per reference-plan
 budget. The weekly ratio below is computed per plan.
 
+Opus 5.6 and Sonnet 5.6 each get a free factor on their 5.5 version's weights once enough windows
+have a large share of them (`fit.new_rows`); until then those windows are left out, and smaller
+amounts count as 5.5.
+
 The log also carries the 7-day percentage, so the same whole windows (5h percentage rising by
 at least 15 points, strictly below 100%) give how many 5h points one 7d point is worth: the
 pooled 5h rise over the pooled 7d rise, bootstrapped by 7d account. Both limits see the same usage,
@@ -40,10 +44,23 @@ from scipy.optimize import least_squares
 
 from . import replay, store
 from .collect import merge_rate_log
-from .fit import LOG_F_BOUNDS, TIE, resample_clusters, summary_tokens
-from .pricing import CATS, MODELS, local, model_factor, price_ratio, row, speed
+from .fit import LOG_F_BOUNDS, ROW_5_5, TIE, new_rows, resample_clusters, summary_tokens
+from .pricing import (
+    CATS,
+    MODELS,
+    OPUS_56,
+    ROW_MODELS,
+    SONNET_56,
+    local,
+    model_factor,
+    price_ratio,
+    row,
+    speed,
+)
 from .store import Store
 from .windows import (
+    FABLE_SHARE,
+    FACTOR_ROWS,
     LENGTH,
     REFERENCE_PLAN,
     UNATTR_SHARE_LIMIT,
@@ -56,11 +73,14 @@ from .windows import (
     has_unexplained_jump,
     parse_rate_log,
     rising,
+    row_share,
     session_timeline,
 )
 
 LOG_W_BOUNDS = (-23.0, -5.0)
 LOG_R_BOUNDS = (-27.0, -5.0)
+# API price ratios to Opus of each token row, to compare rows held in their models' own tokens.
+ROW_RATIOS = np.array([price_ratio(m) for m in ROW_MODELS])
 # Weights the synthetic log is made from: Opus per input token, Sonnet factor, Fable (1h write, read, output).
 SYNTHETIC_W = dict(budget=9.5e6, cw5=1.9, read=0.036, out=7.0, sonnet=1.6, fable=(7.0, 0.108, 24.5))
 SYNTHETIC_PLAN = ("synthetic/team", 1.25)  # the second synthetic account's plan and budget factor
@@ -77,7 +97,7 @@ def read_log(path: Path, S: Store, max_t: float | None = None) -> list[Row]:
 
 def own_tokens(r: dict) -> np.ndarray:
     """Tokens of request `r` per category as fit-log weighs them: Opus and Haiku converted to Opus
-    at API prices, Sonnet and Fable in their own tokens (fast mode included)."""
+    at API prices, the other rows in their models' own tokens (fast mode included)."""
     f = model_factor(r) if row(r) == 0 else [speed(r)] * len(CATS)
     return np.array([r[c] for c in CATS]) * f
 
@@ -192,7 +212,7 @@ def log_windows(
             w_reqs = mine_reqs
             w_comps, _ = attributed(w_comps, timeline, r5, a7, 0)
 
-        X = np.zeros((3, 5))
+        X = np.zeros((len(ROW_MODELS), 5))
         for r in w_reqs:
             X[row(r)] += own_tokens(r)
 
@@ -214,7 +234,29 @@ def log_windows(
     return win_list, unattr_share, n_jumps
 
 
-def fit(W: list[dict], free_cw5: bool = True, fable_mode: str = "free", step: float | None = None) -> dict:
+def uses(w: dict, k: int) -> bool:
+    """Whether a large share of window `w` is the model of token row `k`."""
+    return row_share(w["X"] * ROW_RATIOS, k) >= FABLE_SHARE
+
+
+def without_unfitted(W: list[dict]) -> list[dict]:
+    """`W` without the windows with a large share of a 5.6 model that has too few of them for its own
+    factor: counted as 5.5 they would distort the other weights."""
+    while True:
+        free = new_rows([w["X"] * ROW_RATIOS for w in W])
+        kept = [w for w in W if not any(uses(w, k) for k in ROW_5_5 if k not in free)]
+        if len(kept) == len(W):
+            return W
+        W = kept
+
+
+def fit(
+    W: list[dict],
+    free_cw5: bool = True,
+    fable_mode: str = "free",
+    step: float | None = None,
+    free_new: tuple[int, ...] | None = None,
+) -> dict:
     """Fit Opus weights (normalized to cw1 = 2), Sonnet factor, and Fable weights from `W`.
 
     `fable_mode`:
@@ -225,14 +267,18 @@ def fit(W: list[dict], free_cw5: bool = True, fable_mode: str = "free", step: fl
     Windows on a plan other than the reference (REFERENCE_PLAN, else the most common one) divide
     their predicted share by a free budget factor for that plan, returned in `plans`. With `step`,
     windows starting at or after it also divide by a free factor shared by all plans, returned in
-    `step` (NaN unless there are windows on both sides).
+    `step` (NaN unless there are windows on both sides). `new` holds the fitted factor of each 5.6
+    model's token row in `free_new` (None: those that `new_rows` finds) relative to its 5.5 version;
+    a row left out counts as 5.5.
     """
     dp = np.array([w["dp"] for w in W], float)
     D = np.array([w["X"] for w in W], float)
     tot_cw1 = D[:, :, 2].sum()
     tot_cw5 = D[:, :, 1].sum()
     has_cw5 = free_cw5 and tot_cw1 > 0 and (tot_cw5 / tot_cw1 > 0.01)
-    has_son = bool(D[:, 1].any())
+    has_son = bool(D[:, [1, SONNET_56]].any())
+    if free_new is None:
+        free_new = new_rows(D * ROW_RATIOS)
     n_fab_wins = sum(1 for w in W if w["X"][2].any())
     has_fab = n_fab_wins > 0
     eff_mode = "flat" if (fable_mode == "free" and n_fab_wins < 3) else fable_mode
@@ -253,6 +299,7 @@ def fit(W: list[dict], free_cw5: bool = True, fable_mode: str = "free", step: fl
         return np.stack([X @ TIE, X[:, 3], X[:, 4]], 1)
 
     A, B, C = build_cols(0), build_cols(1), build_cols(2)
+    A6, B6 = build_cols(OPUS_56), build_cols(SONNET_56)
     n_base = 4 if has_cw5 else 3
 
     def unpack(q):
@@ -278,7 +325,8 @@ def fit(W: list[dict], free_cw5: bool = True, fable_mode: str = "free", step: fl
         if has_step:
             bf = bf * np.where(after, np.exp(q[-1]), 1.0)
         v, s, fab = unpack(q[:n_q])
-        base = A + (s * 0.5 * B if has_son else 0.0)
+        new = dict(zip(free_new, np.exp(q[n_p : n_p + len(free_new)]), strict=True))
+        base = A + new.get(OPUS_56, 1.0) * A6 + s * 0.5 * (B + new.get(SONNET_56, 1.0) * B6)
         if not has_fab:
             tot = base @ v
         elif eff_mode == "free":
@@ -311,9 +359,11 @@ def fit(W: list[dict], free_cw5: bool = True, fable_mode: str = "free", step: fl
             lo_b.append(LOG_F_BOUNDS[0])
             hi_b.append(LOG_F_BOUNDS[1])
     n_q = len(q0)
-    q0.extend([0.0] * len(other_plans))
-    lo_b.extend([LOG_F_BOUNDS[0]] * len(other_plans))
-    hi_b.extend([LOG_F_BOUNDS[1]] * len(other_plans))
+    n_p = n_q + len(other_plans)
+    n_f = len(other_plans) + len(free_new)
+    q0.extend([0.0] * n_f)
+    lo_b.extend([LOG_F_BOUNDS[0]] * n_f)
+    hi_b.extend([LOG_F_BOUNDS[1]] * n_f)
     if has_step:
         q0.append(0.0)
         lo_b.append(LOG_F_BOUNDS[0])
@@ -335,9 +385,8 @@ def fit(W: list[dict], free_cw5: bool = True, fable_mode: str = "free", step: fl
         sonnet=s if has_son else float("nan"),
         fable_mode=eff_mode,
         ref_plan=ref_plan,
-        plans={
-            p: float(np.exp(x)) for p, x in zip(other_plans, r.x[n_q : n_q + len(other_plans)], strict=True)
-        },
+        plans={p: float(np.exp(x)) for p, x in zip(other_plans, r.x[n_q:n_p], strict=True)},
+        new={k: float(np.exp(x)) for k, x in zip(free_new, r.x[n_p : n_p + len(free_new)], strict=True)},
         step=float(np.exp(r.x[-1])) if has_step else float("nan"),
         rms=float(np.sqrt(np.mean(raw_err**2))),
         med_abs=float(np.median(np.abs(raw_err))),
@@ -389,21 +438,22 @@ def synthetic(S: Store) -> tuple[list[Row], Store, dict[str, str]]:
 
     Windows are placed onto clean non-colliding timestamps with two concurrent accounts (plus a
     mid-session account switch) and capped below 95% so no window saturates or bleeds across hits.
-    The weights are SYNTHETIC_W; the second account is on SYNTHETIC_PLAN, with a larger budget.
+    The weights are SYNTHETIC_W, with 5.6 tokens counting as 5.5; the second account is on
+    SYNTHETIC_PLAN, with a larger budget.
     """
     w_true = SYNTHETIC_W
     bud = w_true["budget"]
     v_opus = np.array([1.0, w_true["cw5"], 2.0, w_true["read"], w_true["out"]]) / bud
     fw, fr, fo = w_true["fable"]
     v_fab = np.array([0.5 * fw, fw * (w_true["cw5"] / 2.0), fw, fr, fo]) / bud
-    s_fac = w_true["sonnet"]
+    v_son = w_true["sonnet"] * 0.5 * v_opus
     plan, plan_factor = SYNTHETIC_PLAN
 
     R = sorted(S["requests"].values(), key=lambda r: r["t"])
     rows: list[Row] = []
     S_syn = store.empty()
     req_id = 0
-    ws = [w for w in build(S) if not any("Fable" not in fl for fl in w["flags"])]
+    ws = [w for w in build(S) if all("factor needs" in fl for fl in w["flags"])]
     for k, w in enumerate(ws):
         acct = "acct-a" if k % 2 == 0 else "acct-b"
         t_base = 100_000.0 + k * 10_000.0 + (1800.0 if k % 2 else 0.0)
@@ -412,7 +462,7 @@ def synthetic(S: Store) -> tuple[list[Row], Store, dict[str, str]]:
         dt_step = min(30.0, 15_000.0 / max(len(w_reqs), 1))
         pct = 0.0
         for j, r in enumerate(w_reqs):
-            v = (v_opus, s_fac * 0.5 * v_opus, v_fab)[row(r)]
+            v = (v_opus, v_son, v_fab, v_opus, v_son)[row(r)]
             delta = 100.0 * float(own_tokens(r) @ v) / (plan_factor if acct == "acct-b" else 1.0)
             if pct + delta >= 95.0:
                 break
@@ -438,6 +488,7 @@ def _show_fit(label: str, f: dict) -> None:
         f"(own read={f['fable_read']:.4f} out={f['fable_out']:.2f}, rw/opus={f['fable_rw_vs_opus']:.2f}) | "
         f"rms={f['rms']:.2f}pp med={f['med_abs']:.2f}pp"
         + "".join(f" | {p} budget x{x:.3f}" for p, x in f["plans"].items())
+        + "".join(f" | {FACTOR_ROWS[k]} x{x:.2f} its 5.5" for k, x in f["new"].items())
     )
 
 
@@ -450,7 +501,8 @@ def report(
     step: float | None = None,
 ) -> None:
     """Fit whole windows from the rate-limit log, bootstrap by 7d account, and save `bootstrap_log.npz`;
-    with `step`, also fit and bootstrap a budget step there."""
+    with `step`, also fit and bootstrap a budget step there. A synthetic log's bootstrap is not saved:
+    `replay` would take it for the real one."""
     if synthetic_log:
         rows, S_syn, plans = synthetic(S)
         w = SYNTHETIC_W
@@ -476,6 +528,9 @@ def report(
             f"{len(W)} whole windows (dp>=15%){jump_note}, "
             f"unattributed token share in overlaps: {100 * unattr:.2f}%"
         )
+    n_all, W = len(W), without_unfitted(W)
+    if len(W) < n_all:
+        print(f"{n_all - len(W)} left out: >={100 * FABLE_SHARE:.0f}% a 5.6 model with <3 such windows")
     by_plan = collections.Counter(w["plan"] for w in W)
     print("windows per plan: " + ", ".join(f"{p} {n}" for p, n in sorted(by_plan.items())))
 
@@ -494,14 +549,19 @@ def report(
     accts = [w["acct"] for w in W]
     B = []
     plan_b: dict[str, list[float]] = collections.defaultdict(list)
+    new_b: dict[int, list[float]] = collections.defaultdict(list)
     for _ in range(500):
-        g = fit([W[i] for i in resample_clusters(rng, accts)], free_cw5=True, fable_mode="free")
+        ws = [W[i] for i in resample_clusters(rng, accts)]
+        g = fit(ws, free_cw5=True, fable_mode="free", free_new=tuple(f_free["new"]))
         free = g["fable_mode"] == "free"  # fewer than 3 Fable windows in the resample: not a free fit
         fable = (*g["fable_ratios"], g["fable_read"], g["fable_out"]) if free else (np.nan,) * 5
         B.append((g["cw5"], g["read"], g["out"], g["sonnet"], *fable))
         if g["ref_plan"] == f_free["ref_plan"]:
             for p_, x in g["plans"].items():
                 plan_b[p_].append(x)
+        for k, x in g["new"].items():
+            if any(uses(w, k) for w in ws):
+                new_b[k].append(x)
     B = np.array(B, float)
 
     print(
@@ -532,6 +592,13 @@ def report(
             + " / ".join(f"{x:.3f}" for x in q)
             + f" ({len(xs)} resamples with both plans)"
         )
+    for k in f_free["new"]:
+        q = np.percentile(new_b[k], [10, 50, 90]) if new_b[k] else (float("nan"),) * 3
+        print(
+            f"  {FACTOR_ROWS[k]} / its 5.5: "
+            + " / ".join(f"{x:.2f}" for x in q)
+            + f" ({len(new_b[k])} resamples with such windows)"
+        )
 
     if step is not None:
         _report_step(W, step, f_free["ref_plan"])
@@ -557,12 +624,12 @@ def report(
                     f"a full 5h window = {100 / wr['ratio']:.1f}% of 7d"
                 )
 
-    data_dir.mkdir(parents=True, exist_ok=True)
-    np.savez(
-        data_dir / "bootstrap_log.npz",
-        opus_w=B[:, :3],
-        fable_w=B[~np.isnan(B[:, 7])][:, [0, 7, 8]],  # cw5 and Fable's own read and output
-    )
+        data_dir.mkdir(parents=True, exist_ok=True)
+        np.savez(
+            data_dir / "bootstrap_log.npz",
+            opus_w=B[:, :3],
+            fable_w=B[~np.isnan(B[:, 7])][:, [0, 7, 8]],  # cw5 and Fable's own read and output
+        )
 
 
 def _report_step(W: list[dict], step: float, ref_plan: str) -> None:
@@ -578,7 +645,8 @@ def _report_step(W: list[dict], step: float, ref_plan: str) -> None:
     accts = [w["acct"] for w in W]
     xs = []
     for _ in range(500):
-        h = fit([W[i] for i in resample_clusters(rng, accts)], free_cw5=True, fable_mode="free", step=step)
+        ws = [W[i] for i in resample_clusters(rng, accts)]
+        h = fit(ws, free_cw5=True, fable_mode="free", step=step, free_new=tuple(g["new"]))
         if h["ref_plan"] == ref_plan and not np.isnan(h["step"]):
             xs.append(h["step"])
     q = np.percentile(xs, [10, 50, 90]) if xs else (float("nan"),) * 3

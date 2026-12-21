@@ -4,6 +4,7 @@ from zoneinfo import ZoneInfo
 from conftest import T0, assistant, iso, write_jsonl
 
 from cc_compact_tuning import collect, store
+from cc_compact_tuning.windows import parse_rate_log
 
 ROME = ZoneInfo("Europe/Rome")
 
@@ -124,3 +125,35 @@ def test_an_idle_notice_marks_the_compaction_before_it(tmp_path, empty_store):
     collect.scan(write_jsonl(root / "proj" / "s.jsonl", records), root, empty_store)
     C = empty_store["compactions"]
     assert C["cb-idle"]["idle"] is True and C["cb-auto"]["idle"] is False
+
+
+def test_rate_log_keeps_a_line_that_follows_a_partial_line_and_nuls(tmp_path, empty_store):
+    good = "\t".join(["2", "s", "opus", "40", "500", "10", "900", "pro"])
+    log = tmp_path / "rate.tsv"
+    log.write_text("header\n1\ts\topus\t4" + "\0" * 8 + good + "\n" + "\0" * 20 + "\n")
+    collect.merge_rate_log(log, empty_store)
+    assert [r[0] for r in parse_rate_log(empty_store["rate_limits"])] == [2.0]
+
+
+def test_a_copied_compaction_stays_with_the_session_that_made_it(tmp_path, empty_store):
+    root = tmp_path / "projects"
+
+    def boundary(uuid, t):
+        md = dict(trigger="auto", preTokens=168_000, postTokens=12_000)
+        return dict(
+            type="system", subtype="compact_boundary", uuid=uuid, timestamp=iso(t), compactMetadata=md
+        )
+
+    m1, m2 = assistant("m1", T0, out=5), assistant("m2", T0 + 60, out=5)
+    # Resumed sessions: one starts with a copy of the compaction, one compacts before its first request.
+    write_jsonl(root / "p" / "s-a.jsonl", [m1, boundary("cb-1", T0 + 30), m2])
+    write_jsonl(root / "p" / "s-b.jsonl", [boundary("cb-1", T0 + 30), m2, boundary("cb-2", T0 + 90)])
+    for _ in range(2):  # collecting again changes nothing
+        collect.collect(root, tmp_path / "missing.tsv", empty_store)
+        assert {k: c["session"] for k, c in empty_store["compactions"].items()} == {
+            "cb-1": "s-a",
+            "cb-2": "s-b",
+        }
+    empty_store["compactions"]["cb-1"]["session"] = "s-b"  # as stored before: corrected
+    collect.collect(root, tmp_path / "missing.tsv", empty_store)
+    assert empty_store["compactions"]["cb-1"]["session"] == "s-a"

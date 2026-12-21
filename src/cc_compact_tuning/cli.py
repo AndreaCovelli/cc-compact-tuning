@@ -2,12 +2,21 @@
 
 import argparse
 import datetime as dt
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 
 from . import collect, fit, fit_log, replay, store, windows
-from .pricing import MODELS
+from .pricing import MODELS, unlisted
 from .settings import Settings
+
+
+def _warn_unlisted(st: store.Store) -> None:
+    for model, n in unlisted(st["requests"].values()).most_common():
+        print(
+            f"warning: {model} ({n} requests) is not in pricing.py and is counted at Opus 5.5 prices",
+            file=sys.stderr,
+        )
 
 
 def _collect(s: Settings) -> None:
@@ -18,6 +27,7 @@ def _collect(s: Settings) -> None:
     print(f"{n} transcript files scanned into {s.store}")
     for k, v in st.items():
         print(f"  {k}: {len(v)} ({len(v) - before.get(k, 0):+d})")
+    _warn_unlisted(st)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -26,14 +36,16 @@ def main(argv: Sequence[str] | None = None) -> None:
     sub.add_parser("collect", help="merge the transcripts and the rate-limit log into the store")
     sub.add_parser("windows", help="list the 5-hour windows that ended in a limit hit")
     f = sub.add_parser("fit", help="fit the usage weights to the limit-hit windows")
-    f.add_argument("--bootstrap", type=int, default=1000, metavar="N", help="resamples (default 1000)")
+    f.add_argument(
+        "--bootstrap", type=int, default=1000, metavar="N", help="resamples, 0 for none (default 1000)"
+    )
     r = sub.add_parser("replay", help="replay a model's sessions at other auto-compact triggers")
     r.add_argument(
         "--model",
         choices=MODELS,
         default="opus",
         help="model to price the replay as, and whose sessions to replay if it has enough compactions"
-        " of its own, else the Opus sessions (default: opus)",
+        " of its own, else the Opus sessions; opus and sonnet are 5.5 (default: opus)",
     )
     r.add_argument(
         "--weights",
@@ -67,6 +79,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         _collect(s)
         return
     st = store.load(s.store)
+    _warn_unlisted(st)
     plans = windows.load_plans(s.plans)
     if a.cmd == "windows":
         windows.report(st, plans)

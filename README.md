@@ -25,7 +25,7 @@ uv run --locked cc-compact-tuning windows             # 5-hour windows that ende
 uv run --locked cc-compact-tuning fit --bootstrap 1000   # weights from those windows
 uv run --locked cc-compact-tuning replay              # compaction cost, trigger replay, optimum
 uv run --locked cc-compact-tuning replay --weights 1 1.25 2 0.05 5   # with other weights
-uv run --locked cc-compact-tuning replay --model fable   # priced as fable, sonnet or haiku
+uv run --locked cc-compact-tuning replay --model fable   # or sonnet, haiku, opus-5.6, sonnet-5.6
 uv run --locked cc-compact-tuning replay --idle-threshold 130000   # your CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS
 uv run --locked cc-compact-tuning fit-log             # weights from the status line's rate-limit log
 uv run --locked cc-compact-tuning fit-log --step 2026-12-11   # did the budget change on that date?
@@ -33,7 +33,8 @@ uv run --locked cc-compact-tuning fit-log --synthetic # check that fit on a log 
 ```
 
 `fit` and `fit-log` save their bootstraps to the data directory, and `replay` prefers
-`bootstrap_log.npz` when present (falling back to `bootstrap.npy`).
+`bootstrap_log.npz` when present (falling back to `bootstrap.npy`). `fit --bootstrap 0` and
+`fit-log --synthetic` save nothing. `opus` and `sonnet` mean 5.5.
 
 Paths come from the environment and default to:
 
@@ -137,11 +138,17 @@ yours is elsewhere.
   `log(window total)`. Reports degrees-of-freedom-adjusted RMS, leave-one-out RMS, per-window
   leverage, a date-step confound check at the first Fable window, and an output/input ratio
   profile (while `out=5` is a rescaling of the free fit, not a constrained fit). The bootstrap resamples
-  whole 7-day blocks of windows (`8` weeks, since hit windows before the rate-limit log carry no
+  whole 7-day blocks of windows (`10` weeks, since hit windows before the rate-limit log carry no
   account); the Fable factor's interval leaves out the resamples with no Fable-heavy week.
 - **Fable guard (`fit`).** A hit window that is `≥10%` Fable is flagged until there are at
   least `3` clean ones (`MIN_FABLE_WINDOWS`), so a free Fable factor does not absorb single-window
   error.
+- **5.6 models.** Opus 5.6 and Sonnet 5.6 are separate models from 5.5. Both fits give each its own
+  factor relative to its 5.5 version once `3` windows are `≥10%` that model (at API prices); until
+  then both leave such windows out and count smaller amounts as 5.5. `replay` borrows the 5.5
+  version's fitted weights, and says so, until `FITTED_FACTOR` or `FITTED_MODEL_W` has the model.
+  Every command warns about requests on models that `pricing.py` does not list, which count at Opus
+  5.5 prices.
 - **Plans (`fit-log`, `fit`).** Plans have different 5-hour budgets. `fit-log` gives every plan
   other than Pro (`pro/default_claude_ai`) a free budget factor relative to Pro, fitted with the
   shared weights, which stay per Pro budget; the bootstrap reports it from the resamples that hold
@@ -186,7 +193,7 @@ yours is elsewhere.
   `T* = R + sqrt(2 g (rf R + K0 / r))`. Bootstrap intervals over `replay` resample the fitted
   weights and the parent sessions (each with its subagent threads) together (discrete nearest-rank
   percentiles, so `"never"` is not interpolated). They do not cover the simulator's own error, which `replay` prints as the gap
-  between the replay at `168K` and actual usage (`-1.3%` on Opus), nor extrapolation beyond observed
+  between the replay at `168K` and actual usage (`-1.1%` on Opus), nor extrapolation beyond observed
   compaction triggers: nearly all sessions ran at about `168K`, so triggers far from it are
   simulated, not observed.
 - **Idle compaction.** About an hour after a session's last request, while the 1-hour cache is
@@ -215,7 +222,7 @@ yours is elsewhere.
   with `write / budget` from the fits. It is a client-side estimate for a warning, not the
   server's accounting, and the flag can change or disappear.
 - **Other models.** `replay --model` replays a model's own sessions once it has `10` measured auto
-  compactions (`MIN_COMPACTIONS`), else Opus's sessions. For models with per-model weights fitted
+  compactions (`MIN_COMPACTIONS`), else Opus's sessions (for a 5.6 model, its 5.5 version's first). For models with per-model weights fitted
   directly by `fit-log` (`FITTED_MODEL_W`, currently Fable), `replay` uses them on raw tokens
   instead of API price ratios. For models with one fitted factor on their API ratios
   (`FITTED_FACTOR`, currently Sonnet `×1.38`), the fitted scenario multiplies the API ratios by it;

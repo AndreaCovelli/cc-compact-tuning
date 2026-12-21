@@ -9,7 +9,9 @@ Read `README.md` first. Run `mise run check` before committing.
 - Each module starts with a docstring explaining its method. Update it when the method changes.
 - Index token categories through `pricing.CATS`, never a different order. Weights are per Opus
   token, relative to uncached input = 1.
-- Model ids and prices live only in `pricing.py`.
+- Model ids and prices live only in `pricing.py`. Model versions are separate models: a new one needs
+  `PRICES`, `MODELS`, `PREVIOUS` and its own token row (`ROW_MODELS`, `row`, `windows.FACTOR_ROWS`,
+  `fit.ROW_5_5`), and a place in both fits' designs and `fit_log.synthetic`.
 - `statusline/rate-limit-log.sh` writes the columns that `collect`, `windows.parse_rate_log` and
   `windows.account_plans` read; change them together. Old logs lack the last (plan) column.
 - `collect` must stay merge-only and idempotent: Claude Code deletes old transcripts, and the
