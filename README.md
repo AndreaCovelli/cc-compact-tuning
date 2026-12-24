@@ -278,13 +278,15 @@ confirmation:
   `+1.01pp`. One `1%` of Pro's
   7-day limit is `7.62%` of its 5-hour one from Dec 15 (`2` weekly accounts) against `7.64%`
   before, inside the per-account spread (`6.67–8.05`).
-- **Opus 5.6 counts about half of 5.5 (provisional, by hand).** In the Pro window starting Dec 21
-  17:50, Opus 5.5 took the meter from `0` to `59%` (`61.5%` predicted), then Opus 5.6 alone from `59` to
-  `100%` where 5.5's weights predict `83.5` points: `×0.50`, steady over its `41` readings and similar for
-  writes, reads and output (`0.55 / 0.51 / 0.44`). The next window's first `10%` were predicted at
-  `19.9%`. The 7-day meter slowed too (`+5` points, about `11` expected). No 5.5 use since the switch
-  shows whether the model is cheaper or the limits were raised at that moment. The tool's own factor
-  needs `3` windows; one factor on all categories would not move the optimum.
+- **Opus 5.6 counts like 5.5; the `×0.50` is a promotion.** From Dec 21 20:00 to Jan 4 01:00 CET
+  Anthropic counts all included plan usage at half toward the 5-hour and weekly limits
+  ([Holiday 2026 usage promotion](https://support.claude.com/en/articles/19096155-holiday-2026-usage-promotion)).
+  All Opus 5.6 use so far (from Dec 21 20:45) falls inside it. On Dec 24 data `fit-log` puts 5.6 at
+  `×0.50` its 5.5 version (`0.50 / 0.50 / 0.50` at `10/50/90%`), which the promotion explains in full,
+  so at the normal rate a 5.6 token should count about as much as a 5.5 one. By hand, in the window
+  starting Dec 21 17:50, writes, reads and output gave `0.55 / 0.51 / 0.44`. The factor is therefore
+  not in `FITTED_FACTOR`. The fits do not model the promotion: until they do, a 5.6 factor fitted
+  across its end mixes the two rates. Other models are under `5%` of the usage since it started.
 - **Team Standard.** On the same tokens the Team seat's 5-hour meter moves less: its budget is
   `×1.243` Pro's (80%: `1.234–1.247`; one seat over three weeks, so the interval understates the
   uncertainty). One Team window (`Fri 12-18 14:10`, `obs = 95%`, `pred = 49.0%`, `-46.0pp`)
@@ -351,8 +353,8 @@ confirmation:
 Replayed with idle compaction at `130K` (`--idle-threshold 130000`, the setting in use). The plan
 does not enter the replay: a larger budget scales every trigger's cost alike.
 
-**Use a trigger of `168K`–`200K` (window `201K`–`233K`) on Opus and Fable, and about `270K` (window
-`303K`) on Sonnet.** On Opus the replay's own error at the trigger in use is `1.0%`, so `180K`
+**Use a trigger of `168K`–`200K` (window `201K`–`233K`) on Opus 5.5 and Fable, about `250K` (window
+`283K`, provisional) on Opus 5.6, and about `270K` (window `303K`) on Sonnet.** On Opus 5.5 the replay's own error at the trigger in use is `1.0%`, so `180K`
 (the grid best), `168K` and `190K` cannot be told apart. `250K` and above cost `1.5%` or more; never
 compacting, `12.2%`.
 
@@ -370,6 +372,16 @@ compacting, `12.2%`.
   weekly cohorts (`10-27` to `12-15`), the best trigger is `150K`, `180K`, `200K`, `200K`, `200K`,
   `170K`, `200K` and `200K`, and `200K` is within `1.1%` of each cohort's best. Under API weights
   the grid best is `150K` (`140K–160K` within `0.2%`; `168K` is `+0.7%`, `270K` is `+5.6%`).
+- **Opus 5.6 (2026-12-24, provisional):** Three days of its own sessions (`176` + `13` subagent
+  threads, `113` + `12` compactions), on 5.5's fitted weights. The grid best is `250K` (window
+  `283K`), `220K / 250K / 280K` at `10/50/90%` of the bootstrap; `180K` costs `+0.7%`, `168K` `+2.2%`,
+  `200K` `+0.8%`, `270K` `+0.3%`, never `+10.3%`. Under API weights the best is `180K` and `250K` costs
+  `+1.1%`. The simulator's error is `2.3%`, more than these gaps, so the case for `250K` is mostly fewer
+  compactions: `55` on main threads against `105` at `180K`. 5.6 compacts once per `42` requests (5.5
+  since Dec 1: `176`), because its context grows `5.68K` per request (median `2.59K`) against 5.5's
+  `2.21K` (`1.23K`): it makes more tool calls per request (`1.59` vs `0.95`) with larger Bash results
+  (`6.4K` vs `2.5K` characters). The promotion halves every category alike, so it does not move the
+  optimum.
 - **Fable:** Has `16` auto compactions of its own (`≥10`) and replays its own sessions using
   `fit-log`'s Fable weights (`[1, 2.00, 2, 0.0225, 5.71]`). The best trigger is `160K` / `170K` / `300K`
   at `10/50/90%` of `498` joint weight-and-session draws (`168K` costs `0.0 / 0.3 / 2.4%` over the
