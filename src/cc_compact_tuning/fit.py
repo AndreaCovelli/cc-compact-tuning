@@ -10,7 +10,8 @@ to it the same way (5m = 1h * 1.25 / 2). Free: 1h write, cache read, output, and
 and Fable. Their tokens are already converted to Opus at API prices, so a factor of 1 means the
 subscription prices the model relative to Opus as the API does. Opus 5.6 and Sonnet 5.6 each get a
 factor relative to their 5.5 version once MIN_FABLE_WINDOWS windows have a large share of them, and
-count as 5.5 (factor 1) until then.
+count as 5.5 (factor 1) until then. Usage during a promotion (`pricing.PROMOTIONS`), summary requests
+included, is scaled to what counted, so the factors and the budget are at the normal rate.
 
 `report` also prints degrees-of-freedom-adjusted RMS, leave-one-out RMS, per-window leverage, and
 when Fable windows are present, a date-step diagnostic testing whether a budget step at the first
@@ -27,7 +28,7 @@ import numpy as np
 from scipy.optimize import least_squares
 
 from . import replay
-from .pricing import API_W, MODELS, OPUS_56, PREVIOUS, SONNET_56, price_ratio, row
+from .pricing import API_W, MODELS, OPUS_56, PREVIOUS, SONNET_56, price_ratio, promotion, row
 from .store import Store
 from .windows import FABLE_SHARE, FACTOR_ROWS, MIN_FABLE_WINDOWS, WEEK, build, fable_share, row_share
 
@@ -68,7 +69,7 @@ def with_summaries(ws: list[dict], store: Store) -> tuple[list[dict], bool]:
         X = w["X"].copy()
         for c in w["compaction_events"]:
             vec = summary_tokens(c, c["model"], meas)
-            X[row(c)] += vec * price_ratio(c["model"], vec[:4].sum())
+            X[row(c)] += vec * price_ratio(c["model"], vec[:4].sum()) * promotion(c["t"])
         out.append(dict(w, X=X, fable=fable_share(X)))
     return out, True
 

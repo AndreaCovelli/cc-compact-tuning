@@ -3,6 +3,7 @@ import pytest
 from conftest import request
 
 from cc_compact_tuning import fit, replay, store
+from cc_compact_tuning.pricing import PROMOTIONS
 
 TRUE = np.array([2, 0.03, 6]) / 8e6  # budget share per token: write group, read, output
 
@@ -125,6 +126,9 @@ def test_with_summaries_adds_measured_compaction_tokens():
     out_ws, ok = fit.with_summaries([w], S)
     assert ok
     assert out_ws[0]["X"][0] == pytest.approx([3500, 0, 1000, 0.97 * 160e3, 6000])
+    w["compaction_events"][0]["t"] = PROMOTIONS[0][0]
+    (promo,), _ = fit.with_summaries([w], S)
+    assert promo["X"][0] == pytest.approx(out_ws[0]["X"][0] / 2)
 
 
 def test_cluster_resample_draws_whole_clusters():

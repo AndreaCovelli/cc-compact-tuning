@@ -1,4 +1,5 @@
-"""API list prices, and conversion of any model's tokens into Opus-equivalent tokens."""
+"""API list prices, conversion of any model's tokens into Opus-equivalent tokens, and the promotions
+during which usage counts less toward the limits."""
 
 import datetime as dt
 from collections import Counter
@@ -36,6 +37,16 @@ PREVIOUS = {MODELS["opus-5.6"]: MODELS["opus"], MODELS["sonnet-5.6"]: MODELS["so
 # Token rows of the fits (see `row`), each named by a model whose tokens it holds.
 ROW_MODELS = [MODELS[m] for m in ("opus", "sonnet", "fable", "opus-5.6", "sonnet-5.6")]
 OPUS_56, SONNET_56 = 3, 4
+# Periods when plan usage counts at a fraction of its normal rate toward the 5-hour and weekly limits,
+# on every model: (start, end, fraction).
+PROMOTIONS = [
+    # https://support.claude.com/en/articles/19096155-holiday-2026-usage-promotion
+    (
+        dt.datetime(2026, 12, 21, 19, tzinfo=dt.UTC).timestamp(),  # 11:00 PT
+        dt.datetime(2027, 1, 4, 0, tzinfo=dt.UTC).timestamp(),  # Jan 3, 16:00 PT
+        0.5,
+    ),
+]
 
 
 def listed(model: str) -> str | None:
@@ -61,6 +72,11 @@ def price_ratio(model: str, prompt: float = 0) -> list[float]:
 def speed(r: dict[str, Any]) -> float:
     """Price multiplier of the request's speed: fast mode bills 2x."""
     return 2.0 if r.get("speed") == "fast" else 1.0
+
+
+def promotion(t: float) -> float:
+    """Fraction of its normal rate at which usage at time `t` counts toward the limits."""
+    return next((f for start, end, f in PROMOTIONS if start <= t < end), 1.0)
 
 
 def ctx(r: dict[str, Any]) -> float:

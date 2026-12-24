@@ -14,6 +14,8 @@ factor of its own (Fable, Opus 5.6 or Sonnet 5.6) appears in fewer than MIN_FABL
 windows, or when its account is on another plan than REFERENCE_PLAN (plans have different budgets,
 and `fit` fits one).
 
+Tokens used during a promotion (`pricing.PROMOTIONS`) are scaled to what counted toward the limit.
+
 A 7d account's plan is the one most of its log lines carry (the status line logs the plan of the
 latest login, which sessions started before a switch don't use), overridden by the user's plan map
 (`plans.json` in the data directory, {7d reset: plan}) for lines logged before the plan column.
@@ -29,7 +31,7 @@ from typing import Any
 
 import numpy as np
 
-from .pricing import API_W, CATS, MODELS, OPUS_56, ROW_MODELS, SONNET_56, local, model_factor, row
+from .pricing import API_W, CATS, MODELS, OPUS_56, ROW_MODELS, SONNET_56, local, model_factor, promotion, row
 from .store import Store
 
 LENGTH = 5 * 3600  # a 5-hour window
@@ -153,11 +155,12 @@ def has_unexplained_jump(
 
 
 def tokens(reqs: list[dict[str, Any]]) -> np.ndarray:
-    """Opus-equivalent tokens per category at API prices; one row per `pricing.row`."""
+    """Opus-equivalent tokens per category at API prices, scaled by any promotion; one row per
+    `pricing.row`."""
     X = np.zeros((len(ROW_MODELS), 5))
     for r in reqs:
-        f = model_factor(r)
-        X[row(r)] += [r[c] * f[k] for k, c in enumerate(CATS)]
+        f, p = model_factor(r), promotion(r["t"])
+        X[row(r)] += [r[c] * f[k] * p for k, c in enumerate(CATS)]
     return X
 
 

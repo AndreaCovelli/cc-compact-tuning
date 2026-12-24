@@ -2,6 +2,7 @@ import pytest
 from conftest import request
 
 from cc_compact_tuning import store, windows
+from cc_compact_tuning.pricing import PROMOTIONS
 
 H = 3600
 
@@ -21,6 +22,12 @@ def test_window_counts_requests_from_start_to_hit():
     )
     (w,) = windows.build(st)
     assert w["n"] == 2 and w["X"][0][4] == 30 and not w["flags"]
+
+
+def test_usage_during_a_promotion_counts_at_its_fraction():
+    t = PROMOTIONS[0][0]
+    X = windows.tokens([request(t - 1, out=10), request(t, out=10), request(t, "claude-opus-5-6", out=10)])
+    assert list(X[:, 4]) == [15, 0, 0, 5, 0]
 
 
 def test_window_is_cut_at_the_last_login():

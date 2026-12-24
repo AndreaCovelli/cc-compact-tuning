@@ -149,6 +149,13 @@ yours is elsewhere.
   version's fitted weights, and says so, until `FITTED_FACTOR` or `FITTED_MODEL_W` has the model.
   Every command warns about requests on models that `pricing.py` does not list, which count at Opus
   5.5 prices.
+- **Promotions.** Anthropic sometimes counts plan usage at a fraction of its normal rate. `windows`,
+  `fit` and `fit-log` scale the tokens of requests and compaction summaries inside such a period
+  (`pricing.PROMOTIONS`) by that fraction, on every model, so the fitted weights and budgets are at the
+  normal rate. The one listed is the
+  [Holiday 2026 usage promotion](https://support.claude.com/en/articles/19096155-holiday-2026-usage-promotion):
+  half rate from Dec 21 20:00 to Jan 4 01:00 CET. It assumes the account is eligible. `replay` ignores
+  promotions, which scale every trigger's cost alike.
 - **Plans (`fit-log`, `fit`).** Plans have different 5-hour budgets. `fit-log` gives every plan
   other than Pro (`pro/default_claude_ai`) a free budget factor relative to Pro, fitted with the
   shared weights, which stay per Pro budget; the bootstrap reports it from the resamples that hold
@@ -278,15 +285,10 @@ confirmation:
   `+1.01pp`. One `1%` of Pro's
   7-day limit is `7.62%` of its 5-hour one from Dec 15 (`2` weekly accounts) against `7.64%`
   before, inside the per-account spread (`6.67–8.05`).
-- **Opus 5.6 counts like 5.5; the `×0.50` is a promotion.** From Dec 21 20:00 to Jan 4 01:00 CET
-  Anthropic counts all included plan usage at half toward the 5-hour and weekly limits
-  ([Holiday 2026 usage promotion](https://support.claude.com/en/articles/19096155-holiday-2026-usage-promotion)).
-  All Opus 5.6 use so far (from Dec 21 20:45) falls inside it. On Dec 24 data `fit-log` puts 5.6 at
-  `×0.50` its 5.5 version (`0.50 / 0.50 / 0.50` at `10/50/90%`), which the promotion explains in full,
-  so at the normal rate a 5.6 token should count about as much as a 5.5 one. By hand, in the window
-  starting Dec 21 17:50, writes, reads and output gave `0.55 / 0.51 / 0.44`. The factor is therefore
-  not in `FITTED_FACTOR`. The fits do not model the promotion: until they do, a 5.6 factor fitted
-  across its end mixes the two rates. Other models are under `5%` of the usage since it started.
+- **Opus 5.6 counts like 5.5 (2026-12-24).** With the holiday promotion modelled (see Method),
+  `fit-log` puts 5.6 at `×1.01` its 5.5 version (`1.00 / 1.01 / 1.01` at `10/50/90%`) and `fit` at
+  `×1.00`. All 5.6 use so far (from Dec 21 20:45) falls inside the promotion, so this rests on
+  Anthropic's stated half rate; without it the factor is `×0.50`. Windows after Jan 4 will test it.
 - **Team Standard.** On the same tokens the Team seat's 5-hour meter moves less: its budget is
   `×1.243` Pro's (80%: `1.234–1.247`; one seat over three weeks, so the interval understates the
   uncertainty). One Team window (`Fri 12-18 14:10`, `obs = 95%`, `pred = 49.0%`, `-46.0pp`)

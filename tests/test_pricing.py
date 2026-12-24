@@ -1,7 +1,7 @@
 import pytest
 from conftest import request
 
-from cc_compact_tuning.pricing import model_factor, row
+from cc_compact_tuning.pricing import PROMOTIONS, model_factor, promotion, row
 
 
 def test_opus_is_the_unit():
@@ -29,3 +29,8 @@ def test_fast_mode_doubles_and_unknown_models_fall_back():
     assert model_factor(request(0) | dict(speed="fast")) == [2.0] * 5
     assert model_factor(request(0, "claude-sonnet-5-5-20261101")) == [0.5] * 5
     assert model_factor(request(0, "something-else")) == [1.0] * 5
+
+
+def test_usage_counts_half_only_during_the_holiday_promotion():
+    start, end, _ = PROMOTIONS[0]
+    assert [promotion(t) for t in (start - 1, start, end - 1, end)] == [1.0, 0.5, 0.5, 1.0]

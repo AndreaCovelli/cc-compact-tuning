@@ -19,6 +19,9 @@ Opus 5.6 and Sonnet 5.6 each get a free factor on their 5.5 version's weights on
 have a large share of them (`fit.new_rows`); until then those windows are left out, and smaller
 amounts count as 5.5.
 
+Usage during a promotion (`pricing.PROMOTIONS`), summary requests included, is scaled to what counted
+toward the limit, so the weights, factors and budgets are at the normal rate.
+
 The log also carries the 7-day percentage, so the same whole windows (5h percentage rising by
 at least 15 points, strictly below 100%) give how many 5h points one 7d point is worth: the
 pooled 5h rise over the pooled 7d rise, bootstrapped by 7d account. Both limits see the same usage,
@@ -54,6 +57,7 @@ from .pricing import (
     local,
     model_factor,
     price_ratio,
+    promotion,
     row,
     speed,
 )
@@ -97,9 +101,9 @@ def read_log(path: Path, S: Store, max_t: float | None = None) -> list[Row]:
 
 def own_tokens(r: dict) -> np.ndarray:
     """Tokens of request `r` per category as fit-log weighs them: Opus and Haiku converted to Opus
-    at API prices, the other rows in their models' own tokens (fast mode included)."""
+    at API prices, the other rows in their models' own tokens (fast mode and promotions included)."""
     f = model_factor(r) if row(r) == 0 else [speed(r)] * len(CATS)
-    return np.array([r[c] for c in CATS]) * f
+    return np.array([r[c] for c in CATS]) * f * promotion(r["t"])
 
 
 def weekly_windows(rows: list[Row], min_dp: float = 15.0) -> list[tuple[str, float, float]]:
@@ -221,7 +225,7 @@ def log_windows(
                 m = model_of(c)
                 vec = summary_tokens(c, m, meas)
                 ri = row({"model": m})
-                X[ri] += vec * price_ratio(m, vec[:4].sum()) if ri == 0 else vec
+                X[ri] += (vec * price_ratio(m, vec[:4].sum()) if ri == 0 else vec) * promotion(c["t"])
 
         if X.sum() <= 0:
             continue
@@ -462,14 +466,15 @@ def synthetic(S: Store) -> tuple[list[Row], Store, dict[str, str]]:
         dt_step = min(30.0, 15_000.0 / max(len(w_reqs), 1))
         pct = 0.0
         for j, r in enumerate(w_reqs):
+            t_req = t_base + dt_step * (j + 1)
+            sess = f"syn{k:02d}-{j % 3}-sess"
+            r = dict(r, t=t_req, session=sess)
             v = (v_opus, v_son, v_fab, v_opus, v_son)[row(r)]
             delta = 100.0 * float(own_tokens(r) @ v) / (plan_factor if acct == "acct-b" else 1.0)
             if pct + delta >= 95.0:
                 break
             pct += delta
-            t_req = t_base + dt_step * (j + 1)
-            sess = f"syn{k:02d}-{j % 3}-sess"
-            S_syn["requests"][str(req_id)] = dict(r, t=t_req, session=sess)
+            S_syn["requests"][str(req_id)] = r
             req_id += 1
             rows.append(
                 (t_req + 1.0, sess[:8], r["model"] or "opus", round(pct), reset_int, float("nan"), acct)

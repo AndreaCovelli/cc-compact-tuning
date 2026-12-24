@@ -2,8 +2,8 @@ import numpy as np
 import pytest
 from conftest import request
 
-from cc_compact_tuning import fit_log
-from cc_compact_tuning.pricing import CATS, model_factor
+from cc_compact_tuning import fit_log, pricing
+from cc_compact_tuning.pricing import CATS, MODELS, PROMOTIONS, model_factor
 from cc_compact_tuning.windows import parse_rate_log
 
 
@@ -126,6 +126,22 @@ def test_single_account_log_window_preserves_headless_requests(empty_store):
     assert W[0]["X"][0, 2] == 2e5  # both logged and headless requests counted
 
 
+def test_log_windows_scale_requests_and_summaries_during_a_promotion(monkeypatch, empty_store):
+    opus = MODELS["opus"]
+    summary = dict(inp=1e3, cw=1e3, rf=1.0, out=1e3)
+    monkeypatch.setattr(fit_log.replay, "measure_all", lambda S: {opus: summary})
+    t = PROMOTIONS[0][0]
+    empty_store["requests"] = {str(i): request(x, cw1=2e6) for i, x in enumerate((t - 60, t + 60))}
+    empty_store["compactions"] = {
+        str(i): dict(t=x, session="s", agent=None, trigger="auto", pre=1e5)
+        for i, x in enumerate((t - 30, t + 30))
+    }
+    reset = int(t) + 9000
+    rows = [(t - 100, "s", "opus", 0.0, reset, 0.0, "a"), (t + 100, "s", "opus", 40.0, reset, 5.0, "a")]
+    ((w,), _, _) = fit_log.log_windows(rows, empty_store)
+    assert w["X"][0] == pytest.approx([1.5e3, 0, 3e6 + 1.5e3, 1.5e5, 1.5e3])
+
+
 def test_fit_marks_missing_models_as_nan_not_one():
     W = [
         dict(dp=50.0, X=np.array([[0, 0, 2e6, 20e6, 2e5], *[[0] * 5] * 4])),
@@ -167,7 +183,11 @@ def _fill_hit_windows(empty_store):
         )
 
 
-def test_synthetic_generates_clean_two_account_store(empty_store):
+@pytest.mark.parametrize(
+    "promotions", [[], [(300_000.0, 1e6, 0.5)]]
+)  # the original times of half the windows
+def test_synthetic_generates_clean_two_account_store(monkeypatch, empty_store, promotions):
+    monkeypatch.setattr(pricing, "PROMOTIONS", promotions)
     _fill_hit_windows(empty_store)
     rows, S_syn, plans = fit_log.synthetic(empty_store)
     W, _, _ = fit_log.log_windows(rows, S_syn, add_summaries=False, min_dp=10.0, plans=plans)
